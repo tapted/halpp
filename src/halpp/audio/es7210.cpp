@@ -27,10 +27,6 @@ constexpr uint8_t ES7210_TIME_CONTROL1_REG0A = 0x0A;
 constexpr uint8_t ES7210_SDP_INTERFACE1_REG11 = 0x11;
 constexpr uint8_t ES7210_SDP_INTERFACE2_REG12 = 0x12;
 constexpr uint8_t ES7210_ADC34_MUTERANGE_REG14 = 0x14;
-constexpr uint8_t ES7210_ADC1_DIRECT_DB_REG1B = 0x1B;
-constexpr uint8_t ES7210_ADC2_DIRECT_DB_REG1C = 0x1C;
-constexpr uint8_t ES7210_ADC3_DIRECT_DB_REG1D = 0x1D;
-constexpr uint8_t ES7210_ADC4_DIRECT_DB_REG1E = 0x1E;
 constexpr uint8_t ES7210_ADC34_HPF2_REG20 = 0x20;
 constexpr uint8_t ES7210_ADC34_HPF1_REG21 = 0x21;
 constexpr uint8_t ES7210_ADC12_HPF2_REG22 = 0x22;
@@ -182,8 +178,8 @@ EspResult<> Es7210::powerdown() {
   if (EspError err = set_digital_volume(-95)) return err;
 
   // 2. Power down MIC1-4 bias, PGA, and ADC blocks
-  if (EspError err = write_reg(ES7210_MIC12_POWER_REG4B, 0x00)) return err;
-  if (EspError err = write_reg(ES7210_MIC34_POWER_REG4C, 0x00)) return err;
+  if (EspError err = write_reg(ES7210_MIC12_POWER_REG4B, 0xFF)) return err;
+  if (EspError err = write_reg(ES7210_MIC34_POWER_REG4C, 0xFF)) return err;
   if (EspError err = write_reg(ES7210_MIC1_POWER_REG47, 0x00)) return err;
   if (EspError err = write_reg(ES7210_MIC2_POWER_REG48, 0x00)) return err;
   if (EspError err = write_reg(ES7210_MIC3_POWER_REG49, 0x00)) return err;
@@ -250,12 +246,17 @@ EspResult<> Es7210::start(I2CDevice i2c_dev, const Es7210Config& config) {
 
   if (EspError err = config_sample_rate(config.sample_rate_hz, config.mclk_ratio)) return err;
 
-  // 7. Power down DLL (bypassed), enable MIC bias + ADC1-4 + PGA1-4, and start CSM
+  // 7. Power down DLL (bypassed), start CSM, then enable clocks & MIC1-4 bias/ADC/PGA
   if (EspError err = write_reg(ES7210_POWER_DOWN_REG06, 0x04)) return err;
   if (EspError err = write_reg(ES7210_MIC12_POWER_REG4B, 0x0F)) return err;
   if (EspError err = write_reg(ES7210_MIC34_POWER_REG4C, 0x0F)) return err;
   if (EspError err = write_reg(ES7210_RESET_REG00, 0x71)) return err;
   if (EspError err = write_reg(ES7210_RESET_REG00, 0x41)) return err;
+
+  // Equivalent of es7210_mic_select: enable ADC1-4 clocks and clear all power-down bits
+  if (EspError err = write_reg(ES7210_CLOCK_OFF_REG01, 0x00)) return err;
+  if (EspError err = write_reg(ES7210_MIC12_POWER_REG4B, 0x00)) return err;
+  if (EspError err = write_reg(ES7210_MIC34_POWER_REG4C, 0x00)) return err;
 
   return ESP_OK;
 }
@@ -330,10 +331,10 @@ EspResult<> Es7210::set_digital_volume(int8_t volume_db) {
 
   // 0x00 = -95.5 dB, 0xBF (191) = 0 dB, 0xFF = +32 dB (0.5 dB/step)
   const uint8_t reg_val = static_cast<uint8_t>(191 + volume_db * 2);
-  if (EspError err = write_reg(ES7210_ADC1_DIRECT_DB_REG1B, reg_val)) return err;
-  if (EspError err = write_reg(ES7210_ADC2_DIRECT_DB_REG1C, reg_val)) return err;
-  if (EspError err = write_reg(ES7210_ADC3_DIRECT_DB_REG1D, reg_val)) return err;
-  return write_reg(ES7210_ADC4_DIRECT_DB_REG1E, reg_val);
+  if (EspError err = write_reg(ES7210_ADC4_MAX_GAIN_REG1B, reg_val)) return err;
+  if (EspError err = write_reg(ES7210_ADC3_MAX_GAIN_REG1C, reg_val)) return err;
+  if (EspError err = write_reg(ES7210_ADC2_MAX_GAIN_REG1D, reg_val)) return err;
+  return write_reg(ES7210_ADC1_MAX_GAIN_REG1E, reg_val);
 }
 
 EspResult<> Es7210::set_channel_gain(uint8_t channel, Es7210MicGain gain) {
@@ -355,8 +356,11 @@ EspResult<> Es7210::set_channel_volume(uint8_t channel, int8_t volume_db) {
 
 EspResult<> Es7210::set_channel_enabled(uint8_t channel, bool enable) {
   if (channel < 1 || channel > 4) return ESP_ERR_INVALID_ARG;
-  const uint8_t reg = static_cast<uint8_t>(ES7210_MIC1_POWER_REG47 + (channel - 1));
-  return write_reg(reg, enable ? 0x08 : 0x00);
+  const uint8_t reg = static_cast<uint8_t>(ES7210_MIC1_GAIN_REG43 + (channel - 1));
+  uint8_t val = 0;
+  if (EspError err = read_reg(reg, val)) return err;
+  val = enable ? static_cast<uint8_t>(val | 0x10) : static_cast<uint8_t>(val & ~0x10);
+  return write_reg(reg, val);
 }
 
 EspResult<> Es7210::set_mic_mute(bool mute) {
@@ -446,8 +450,8 @@ EspResult<> Es7210::init_default(uint8_t i2c_address) {
   set_digital_volume(config_.default_volume_db);
 
   if (config_.aec_ref_channel >= 1 && config_.aec_ref_channel <= 4) {
-    // Keep the speaker AEC reference channel at 0 dB analog + 0 dB digital so it never clips
-    set_channel_gain(config_.aec_ref_channel, Es7210MicGain::Gain0dB);
+    // Keep the speaker AEC reference channel at 24 dB analog + 0 dB digital so it never clips
+    set_channel_gain(config_.aec_ref_channel, Es7210MicGain::Gain37_5dB);
     set_channel_volume(config_.aec_ref_channel, 0);
     // Power down unused MIC4 (Slot 3)
     if (config_.aec_ref_channel != 4) {

@@ -156,7 +156,7 @@ struct SharedDefaults {
     static constexpr gpio_num_t PIN_AMP_ENABLE = GPIO_NUM_NC;  // GPIO to enable the amplifier
 
     static constexpr float MIC_DEFAULT_GAIN_DB = 24.0f;  // Matches ES7210_MIC_GAIN_24DB
-    static constexpr int8_t MIC_DEFAULT_VOLUME_DB = 32;  // Matches es7210_config_volume(..., 32
+    static constexpr int8_t MIC_DEFAULT_VOLUME_DB = 0;   // Matches es7210_config_volume(..., 32
 
     static constexpr gpio_num_t PIN_DATA_IN = GPIO_NUM_NC;   // I2S Data In (from Mic)
     static constexpr gpio_num_t PIN_DATA_OUT = GPIO_NUM_NC;  // I2S Data Out (to Speaker)
