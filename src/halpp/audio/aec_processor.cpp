@@ -1,8 +1,12 @@
 #include "halpp/audio/aec_processor.hpp"
 
 #include <cinttypes>
+#include <cstring>
+#include <esp_fourcc.h>
 #include <esp_gmf_aec.h>
+#include <esp_gmf_audio_element.h>
 #include <esp_gmf_element.h>
+#include <esp_gmf_info.h>
 #include <esp_gmf_obj.h>
 #include <esp_gmf_payload.h>
 #include <esp_gmf_port.h>
@@ -152,7 +156,14 @@ EspResult<> AecProcessor::begin(const AecProcessorConfig& cfg) {
   esp_gmf_element_register_out_port(aec_el_, out_port_);
   in_port_ = nullptr;
   out_port_ = nullptr;
-
+  esp_gmf_info_sound_t snd_info = {
+      .format_id = ESP_FOURCC_PCM,
+      .sample_rates = static_cast<int>(mic_.config().sample_rate),
+      .bitrate = 0,
+      .channels = static_cast<uint8_t>(std::strlen(cfg.input_format)),
+      .bits = 16,
+  };
+  esp_gmf_audio_el_set_snd_info(aec_el_, &snd_info);
   if (esp_gmf_element_process_open(aec_el_, nullptr) != ESP_GMF_JOB_ERR_OK) {
     esp_gmf_obj_delete(aec_el_);
     aec_el_ = nullptr;
