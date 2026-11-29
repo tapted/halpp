@@ -176,6 +176,15 @@ struct SharedDefaults {
     // two mics, this will need to be true even if you have a mono speaker.
     static constexpr bool IS_STEREO = true;
     static constexpr uint8_t MAX_MIXER_STREAMS = 4;
+
+    // Shared clock multiplier (256 for 16/32-bit, 384 for 24-bit)
+    static constexpr i2s_mclk_multiple_t MCLK_MULTIPLE = I2S_MCLK_MULTIPLE_256;
+
+    // TX slot width override for Standard mode (I2S_SLOT_BIT_WIDTH_AUTO derives the width
+    // automatically: matches BITS_PER_SAMPLE in STD mode, or widens to match RX TDM BCLK).
+    static constexpr i2s_slot_bit_width_t TX_SLOT_BIT_WIDTH = I2S_SLOT_BIT_WIDTH_AUTO;
+    static constexpr uint8_t RX_TDM_SLOTS = 0;       // 0 = Standard I2S RX
+    static constexpr uint16_t RX_TDM_SLOT_MASK = 0;  // Ignored when RX_TDM_SLOTS == 0
   };
 };  // SharedDefaults
 

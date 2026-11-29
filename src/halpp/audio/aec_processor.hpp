@@ -4,18 +4,18 @@
 #include <cstdint>
 
 #include "espbase/esp_result.hpp"
-
-typedef void* esp_gmf_element_handle_t;
-typedef struct esp_gmf_port_* esp_gmf_port_handle_t;
+#include "halpp/config.hpp"
 
 namespace halpp::audio {
 
 class Microphone;
 
 struct AecProcessorConfig {
-  uint8_t filter_len = 4;                 // Recommended tail length for ESP32-S3
-  const char* input_format = "MMRN";  // Slot 0=Mic1, Slot 1=Mic2, Slot 2=Ref(Mic3), Slot 3=Unused
-  bool high_perf = true;
+  uint8_t filter_len = 4;                                  // Recommended tail length for ESP32-S3
+  uint8_t tdm_slots = halpp::config::Audio::RX_TDM_SLOTS;  // 4-slot TDM from ES7210
+  uint8_t mic_slot = 0;                                    // Slot 0 = MIC1
+  uint8_t ref_slot = 1;    // Slot 1 = MIC3 (hardware speaker AEC loopback on 1.85C V2)
+  bool high_perf = false;  // false = AEC_MODE_FD_LOW_COST (recommended), true = HIGH_PERF
 };
 
 class AecProcessor {
@@ -27,31 +27,30 @@ class AecProcessor {
   void end();
 
   bool is_running() const { return is_running_; }
+  size_t frame_size() const { return frame_samples_; }
 
-  // Reads clean, echo-cancelled 16-bit mono 16 kHz PCM frames into `mono_samples`.
-  // `max_samples` must be at least one AFE frame (typically 256 or 512 samples).
-  // Returns the number of mono int16_t samples written.
+  // Reads one echo-cancelled 16-bit mono 16 kHz PCM frame into `mono_samples`.
+  // `max_samples` must be >= frame_size() (512 samples in FD mode).
+  // Returns frame_size() on success, or 0 if timed out before a full frame arrived.
   EspResult<size_t> read(int16_t* mono_samples, size_t max_samples, uint32_t timeout_ms = 100);
 
  private:
-  class Impl;
-  friend class AecProcessor::Impl;
-  static constexpr size_t MAX_TDM_FRAME_SAMPLES = 512 * 4;  // 512 frames x 4 TDM slots (4 KB)
-
   Microphone& mic_;
   bool is_running_ = false;
+  AecProcessorConfig cfg_{};
 
-  esp_gmf_element_handle_t aec_el_ = nullptr;
-  esp_gmf_port_handle_t in_port_ = nullptr;
-  esp_gmf_port_handle_t out_port_ = nullptr;
+  void* aec_ = nullptr;  // Opaque aec_handle_t* to keep esp_aec.h out of the header
+  size_t frame_samples_ = 0;
 
-  int16_t tdm_scratch_[MAX_TDM_FRAME_SAMPLES]{};
+  // 16-byte aligned buffers required by ESP32-S3 SIMD AEC kernels
+  int16_t* mic_buf_ = nullptr;
+  int16_t* ref_buf_ = nullptr;
+  int16_t* out_buf_ = nullptr;
 
-  // Per-call transfer state used by zero-copy port callbacks
-  int16_t* out_dst_ = nullptr;
-  size_t out_cap_bytes_ = 0;
-  size_t out_written_bytes_ = 0;
-  uint32_t current_timeout_ms_ = 100;
+  // PSRAM staging buffer for raw interleaved TDM frames from I2S
+  uint8_t* tdm_buf_ = nullptr;
+  size_t tdm_buf_bytes_ = 0;
+  size_t tdm_filled_bytes_ = 0;
 
   AecProcessor(const AecProcessor&) = delete;
   AecProcessor& operator=(const AecProcessor&) = delete;

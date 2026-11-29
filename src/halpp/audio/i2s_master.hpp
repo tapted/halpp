@@ -30,7 +30,6 @@ class I2SMaster {
 
   EspResult<> maybe_allocate_i2s();
   void maybe_deallocate_i2s();
-  void _deinit_i2s();
 
   std::mutex _mutex;
   int _tx_refs = 0;

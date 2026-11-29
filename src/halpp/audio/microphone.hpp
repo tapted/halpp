@@ -20,7 +20,7 @@ class Microphone {
     i2s_data_bit_width_t bits_per_sample = halpp::config::Audio::MIC_BITS_PER_SAMPLE;
     float default_gain_db = halpp::config::Audio::MIC_DEFAULT_GAIN_DB;
     int8_t default_volume_db = halpp::config::Audio::MIC_DEFAULT_VOLUME_DB;
-    bool tdm_enable = true;
+    bool tdm_enable = halpp::config::Audio::RX_TDM_SLOTS > 0;
     uint8_t aec_ref_channel = 3;  // MIC3 = speaker loopback on 1.85C V2 (0 = none)
   };
 
