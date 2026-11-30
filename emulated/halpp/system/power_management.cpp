@@ -1,0 +1,47 @@
+#include "halpp/system/power_management.hpp"
+
+namespace halpp {
+
+bool screen_sleeping = false;
+void (*disable_touch_on_screen_sleep_callback)() = nullptr;
+
+namespace {
+uint32_t current_timeout_ms = 30000;
+int lock_count = 0;
+}  // namespace
+
+void init_power_management() {
+  screen_sleeping = false;
+}
+
+bool wake_up_screen(int8_t /*level*/) {
+  bool was_sleeping = screen_sleeping;
+  screen_sleeping = false;
+  return was_sleeping;
+}
+
+void power_save_set_timeout(uint32_t timeout_ms) {
+  current_timeout_ms = timeout_ms;
+}
+
+void power_save_reset_timeout() {
+  current_timeout_ms = 30000;
+}
+
+void fade_screen_now() {
+  if (lock_count == 0) {
+    screen_sleeping = true;
+  }
+}
+
+ScopedPowerDisable::ScopedPowerDisable(PowerLock flags) : flags_(flags) {
+  ++lock_count;
+}
+
+ScopedPowerDisable::~ScopedPowerDisable() {
+  if (lock_count > 0) {
+    --lock_count;
+  }
+}
+
+}  // namespace halpp

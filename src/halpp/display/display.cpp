@@ -57,7 +57,7 @@ static std::optional<uint32_t> lvgl_step_function(LVGLTaskType&) {
 
 namespace halpp {
 
-constinit Display::DisplayLock Display::mutex;
+constinit DisplayBase::DisplayLock DisplayBase::mutex;
 
 Display& Display::instance() {
   // This is DisplayType -- not Display -- so we can't use DefaultInstance here :/.
@@ -87,16 +87,16 @@ void Display::begin_direct() {
   flush_sem_ = xSemaphoreCreateBinary();
 }
 
-void Display::DisplayLock::lock() {
+void DisplayBase::DisplayLock::lock() {
   lvgl_mutex.lock();
 }
 
-void Display::DisplayLock::unlock() {
+void DisplayBase::DisplayLock::unlock() {
   lvgl_mutex.unlock();
-  Display::notify();  // Notify the LVGL task to run immediately after unlocking
+  DisplayBase::notify();  // Notify the LVGL task to run immediately after unlocking
 }
 
-void Display::notify() {
+void DisplayBase::notify() {
   lvgl_task.notify();
 }
 

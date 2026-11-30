@@ -9,9 +9,9 @@
 #include <esp_lcd_types.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
-#include <mutex>
 
 #include "espbase/esp_result.hpp"
+#include "halpp/display/display_base.hpp"
 
 struct _lv_display_t;
 typedef struct _lv_display_t lv_display_t;
@@ -23,10 +23,7 @@ enum class BacklightState {
   On = 1,
 };
 
-class Display {
- private:
-  struct DisplayLock;
-
+class Display : public DisplayBase {
  public:
   static Display& instance();
   static EspResult<> init_default();
@@ -34,14 +31,6 @@ class Display {
 
   virtual EspResult<> begin() = 0;
   virtual ~Display() { reset(); }
-
-  // RAII-style lock for thread-safe LVGL access. Locks the internal mutex on construction. Unlocks
-  // and notifies the LVGL task to redraw on destruction.
-  struct Guard {
-    std::lock_guard<DisplayLock> lock{mutex};
-  };
-  // Notifies the LVGL task to redraw.
-  static void notify();
 
   struct Config {
     uint16_t width = 0;
@@ -111,16 +100,6 @@ class Display {
   SemaphoreHandle_t flush_sem_ = nullptr;
   bool next_flush_is_last_ = false;
   bool is_flushing_ = false;
-
-  // Locks an internal mutex and notifies LVGL to redraw on unlock.
-  struct DisplayLock {
-   private:
-    friend class std::lock_guard<DisplayLock>;
-    void lock();
-    void unlock();
-  };
-
-  static DisplayLock mutex;
 
   // Non-copyable, non-movable, so we can pass `this` as user_ctx.
   Display(const Display&) = delete;
