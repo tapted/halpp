@@ -31,11 +31,17 @@ class Touch : public halpp::DefaultInstance<Touch> {
     return emplace_default_instance(lock).begin(driver_init_fn, on_screen_touched);
   }
 
+  static EspResult<> init_default(void (*on_screen_touched)() = nullptr) {
+    std::lock_guard<std::mutex> lock(default_mutex());
+    return emplace_default_instance(lock).begin(on_screen_touched);
+  }
+
   // Initializes the I2C IO, Touch Controller, and LVGL Input Device.
   // `on_screen_touched` is called from the main loop when a touch event is detected OR if
   // config::lvgl::USE_MAIN_LOOP is false, it is called directly from the ISR context (without
   // asking lvgl to read the input device).
   EspResult<> begin(TouchInitFn driver_init_fn, void (*on_screen_touched)());
+  EspResult<> begin(void (*on_screen_touched)() = nullptr);
   EspResult<> reset();
 
   // Forces LVGL to read the touch data if an event is pending

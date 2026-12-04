@@ -4,6 +4,7 @@
 #include <cstring>
 #include <esp_log.h>
 #include <hal/gpio_types.h>
+#include <type_traits>
 
 #include "espbase/main_loop.hpp"
 #include "halpp/config.hpp"
@@ -27,6 +28,17 @@ namespace halpp::display {
 Touch::~Touch() {
   reset();
 }
+
+EspResult<void> Touch::begin(void (*on_screen_touched)()) {
+  if constexpr (std::is_same_v<std::decay_t<decltype(config::Touch::NEW_TOUCH_FUNC)>,
+                               std::nullptr_t>) {
+    ESP_LOGE(TAG, "No NEW_TOUCH_FUNC defined in halpp::config::Touch");
+    return ESP_ERR_NOT_SUPPORTED;
+  } else {
+    return begin(config::Touch::NEW_TOUCH_FUNC, on_screen_touched);
+  }
+}
+
 EspResult<void> Touch::begin(TouchInitFn driver_init_fn, void (*on_screen_touched)()) {
   if (touch_handle_ || lv_indev_) return ESP_OK;
   this->on_screen_touched = on_screen_touched;

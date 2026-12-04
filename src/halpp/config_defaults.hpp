@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <driver/i2s_types.h>
 #include <esp_lcd_panel_dev.h>
@@ -123,9 +124,10 @@ struct SharedDefaults {
     static constexpr uint8_t BACKLIGHT_MAX = 100;     // Max backlight level (0-100)
   };
   struct Touch {
-    static constexpr uint8_t I2C_ADDRESS = 0x15;              // Default I2C address for CST816S
-    static constexpr gpio_num_t PIN_INTERRUPT = GPIO_NUM_NC;  // Touch interrupt pin
-    static constexpr uint32_t PIN_MASK_RESET = 0;             // EXIO reset pin bitmask
+    static constexpr uint8_t I2C_ADDRESS = 0x15;               // Default I2C address for CST816S
+    static constexpr gpio_num_t PIN_INTERRUPT = GPIO_NUM_NC;   // Touch interrupt pin
+    static constexpr uint32_t PIN_MASK_RESET = 0;              // EXIO reset pin bitmask
+    static constexpr std::nullptr_t NEW_TOUCH_FUNC = nullptr;  // Override with esp_lcd_touch_new_i2c_*
   };
   struct Display7Seg {
     static constexpr uint8_t I2C_ADDRESS = 0x70;  // Default I2C address for HT16K33
