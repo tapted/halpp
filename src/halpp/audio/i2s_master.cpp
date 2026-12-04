@@ -144,6 +144,10 @@ EspResult<> init_rx_channel(i2s_chan_handle_t rx_handle) {
   }
 }
 
+constexpr bool HAS_TX = AudioCfg::PIN_DATA_OUT != GPIO_NUM_NC;
+constexpr bool HAS_RX = AudioCfg::PIN_DATA_IN != GPIO_NUM_NC;
+constexpr bool IS_FULL_DUPLEX = HAS_TX && HAS_RX;
+
 }  // namespace
 
 I2SMaster::I2SMaster() {
@@ -155,51 +159,40 @@ I2SMaster::~I2SMaster() {
 
 EspResult<> I2SMaster::retain_tx(i2s_chan_handle_t* out_handle) {
   std::lock_guard<std::mutex> lock(_mutex);
+  if constexpr (!HAS_TX) {
+    return EspError(ESP_ERR_NOT_SUPPORTED).log(TAG, "I2S TX pin is not configured");
+  }
   if (EspError err = maybe_allocate_i2s()) return err;
 
-  if (!_tx_initialized) {
-    // If Mic is currently running, briefly disable it to sync hardware clocks safely
-    const bool rx_was_running = (_rx_refs > 0);
-    if (rx_was_running) i2s_channel_disable(_rx_handle);
-
-    i2s_std_config_t cfg = get_std_tx_cfg();
-    if (EspError err = i2s_channel_init_std_mode(_tx_handle, &cfg)) {
-      if (rx_was_running) i2s_channel_enable(_rx_handle);
+  if (!_tx_enabled) {
+    if (EspError err = i2s_channel_enable(_tx_handle)) {
       maybe_deallocate_i2s();
-      return err.log(TAG, "Failed to initialize I2S TX channel");
+      return err.log(TAG, "Failed to enable I2S TX channel");
     }
-    _tx_initialized = true;
-
-    if (rx_was_running) i2s_channel_enable(_rx_handle);
+    _tx_enabled = true;
   }
 
   _tx_refs++;
-  if (_tx_refs == 1) i2s_channel_enable(_tx_handle);
   *out_handle = _tx_handle;
   return ESP_OK;
 }
 
 EspResult<> I2SMaster::retain_rx(i2s_chan_handle_t* out_handle) {
   std::lock_guard<std::mutex> lock(_mutex);
+  if constexpr (!HAS_RX) {
+    return EspError(ESP_ERR_NOT_SUPPORTED).log(TAG, "I2S RX pin is not configured");
+  }
   if (EspError err = maybe_allocate_i2s()) return err;
 
-  if (!_rx_initialized) {
-    // If Speaker is currently running, briefly disable it to sync hardware clocks safely
-    const bool tx_was_running = (_tx_refs > 0);
-    if (tx_was_running) i2s_channel_disable(_tx_handle);
-
-    if (EspError err = init_rx_channel(_rx_handle)) {
-      if (tx_was_running) i2s_channel_enable(_tx_handle);
+  if (!_rx_enabled) {
+    if (EspError err = i2s_channel_enable(_rx_handle)) {
       maybe_deallocate_i2s();
-      return err.log(TAG, "Failed to initialize I2S RX channel");
+      return err.log(TAG, "Failed to enable I2S RX channel");
     }
-    _rx_initialized = true;
-
-    if (tx_was_running) i2s_channel_enable(_tx_handle);
+    _rx_enabled = true;
   }
 
   _rx_refs++;
-  if (_rx_refs == 1) i2s_channel_enable(_rx_handle);
   *out_handle = _rx_handle;
   return ESP_OK;
 }
@@ -208,7 +201,15 @@ void I2SMaster::release_tx() {
   std::lock_guard<std::mutex> lock(_mutex);
   if (_tx_refs > 0) {
     _tx_refs--;
-    if (_tx_refs == 0) i2s_channel_disable(_tx_handle);
+    // In full-duplex mode TX is always the BCLK/WS clock master for the RX slave.
+    // Keep TX enabled (auto_clear outputs zeros) while RX is still active, and only
+    // disable TX once all users have released in maybe_deallocate_i2s().
+    if constexpr (!IS_FULL_DUPLEX) {
+      if (_tx_refs == 0 && _tx_enabled) {
+        i2s_channel_disable(_tx_handle);
+        _tx_enabled = false;
+      }
+    }
   }
   maybe_deallocate_i2s();
 }
@@ -217,20 +218,78 @@ void I2SMaster::release_rx() {
   std::lock_guard<std::mutex> lock(_mutex);
   if (_rx_refs > 0) {
     _rx_refs--;
-    if (_rx_refs == 0) i2s_channel_disable(_rx_handle);
+    if (_rx_refs == 0 && _rx_enabled) {
+      i2s_channel_disable(_rx_handle);
+      _rx_enabled = false;
+    }
   }
   maybe_deallocate_i2s();
 }
 
 EspResult<> I2SMaster::maybe_allocate_i2s() {
-  if (!_i2s_allocated) {
-    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(AudioCfg::I2S_PORT, I2S_ROLE_MASTER);
-    chan_cfg.auto_clear = true;
-    if (EspError err = i2s_new_channel(&chan_cfg, &_tx_handle, &_rx_handle)) {
-      return err.log(TAG, "Failed to allocate I2S channel");
-    }
-    _i2s_allocated = true;
+  if (_i2s_allocated) return ESP_OK;
+
+  i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(AudioCfg::I2S_PORT, I2S_ROLE_MASTER);
+  chan_cfg.auto_clear = true;
+  if (EspError err = i2s_new_channel(&chan_cfg, HAS_TX ? &_tx_handle : nullptr,
+                                     HAS_RX ? &_rx_handle : nullptr)) {
+    return err.log(TAG, "Failed to allocate I2S channel");
   }
+
+  auto cleanup = [this]() {
+    if (_rx_enabled) {
+      i2s_channel_disable(_rx_handle);
+      _rx_enabled = false;
+    }
+    if (_tx_enabled) {
+      i2s_channel_disable(_tx_handle);
+      _tx_enabled = false;
+    }
+    if (_rx_handle) {
+      i2s_del_channel(_rx_handle);
+      _rx_handle = nullptr;
+    }
+    if (_tx_handle) {
+      i2s_del_channel(_tx_handle);
+      _tx_handle = nullptr;
+    }
+  };
+
+  // CRITICAL (ESP32-S3 full-duplex hardware constraint):
+  // Always initialize TX FIRST (clock master) and RX SECOND (full-duplex slave) up front before
+  // either channel is enabled. On ESP32-S3, internal full-duplex slave minimum MCLK/BCLK ratios
+  // are TX slave >= 6 vs RX slave >= 4. With MCLK = 256*fs and 4-slot TDM BCLK = 64*fs
+  // (ratio = 4), initializing RX first demotes TX to slave (ratio 4 < 6), corrupting TX into
+  // full-scale static. Initializing both up front also avoids disabling an active channel
+  // mid-stream when the opposite direction starts.
+  if constexpr (HAS_TX) {
+    i2s_std_config_t cfg = get_std_tx_cfg();
+    if (EspError err = i2s_channel_init_std_mode(_tx_handle, &cfg)) {
+      cleanup();
+      return err.log(TAG, "Failed to initialize I2S TX channel");
+    }
+  }
+
+  if constexpr (HAS_RX) {
+    if (EspError err = init_rx_channel(_rx_handle)) {
+      cleanup();
+      return err.log(TAG, "Failed to initialize I2S RX channel");
+    }
+  }
+
+  if constexpr (IS_FULL_DUPLEX) {
+    // Enable Master TX immediately so BCLK/WS are continuously driven for the RX slave even when
+    // only the microphone is active. auto_clear ensures TX outputs zeros while speaker is idle.
+    if (EspError err = i2s_channel_enable(_tx_handle)) {
+      cleanup();
+      return err.log(TAG, "Failed to enable full-duplex master TX channel");
+    }
+    _tx_enabled = true;
+  }
+
+  _i2s_allocated = true;
+  ESP_LOGI(TAG, "I2S allocated (full_duplex=%d, TX=master, RX=%s)", IS_FULL_DUPLEX ? 1 : 0,
+           IS_FULL_DUPLEX ? "slave" : (HAS_RX ? "master" : "none"));
   return ESP_OK;
 }
 
@@ -239,13 +298,23 @@ void I2SMaster::maybe_deallocate_i2s() {
 
   if (_i2s_allocated) {
     ESP_LOGI(TAG, "All audio users released. Tearing down I2S.");
-    i2s_del_channel(_tx_handle);
-    i2s_del_channel(_rx_handle);
+    if (_rx_enabled) {
+      i2s_channel_disable(_rx_handle);
+      _rx_enabled = false;
+    }
+    if (_tx_enabled) {
+      i2s_channel_disable(_tx_handle);
+      _tx_enabled = false;
+    }
+    if (_rx_handle) {
+      i2s_del_channel(_rx_handle);
+      _rx_handle = nullptr;
+    }
+    if (_tx_handle) {
+      i2s_del_channel(_tx_handle);
+      _tx_handle = nullptr;
+    }
     _i2s_allocated = false;
-    _tx_initialized = false;
-    _rx_initialized = false;
-    _tx_handle = nullptr;
-    _rx_handle = nullptr;
   }
 }
 

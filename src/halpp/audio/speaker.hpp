@@ -35,7 +35,7 @@ class Speaker {
   EspResult<> set_hardware_volume(uint8_t percent);
   uint8_t get_hardware_volume() const { return volume_; }
 
-  EspResult<size_t> write(const void* samples, size_t count, uint32_t timeout_ms = 1000000);
+  EspResult<size_t> write(const void* samples, size_t count, uint32_t timeout_ms = 1000);
 
  protected:
   Config config_;

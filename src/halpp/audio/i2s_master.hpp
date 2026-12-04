@@ -36,8 +36,8 @@ class I2SMaster {
   int _rx_refs = 0;
 
   bool _i2s_allocated = false;
-  bool _tx_initialized = false;
-  bool _rx_initialized = false;
+  bool _tx_enabled = false;
+  bool _rx_enabled = false;
 
   i2s_chan_handle_t _tx_handle = nullptr;
   i2s_chan_handle_t _rx_handle = nullptr;
