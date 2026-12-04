@@ -4,6 +4,8 @@
  * @file waveshare_185c_v2.hpp
  * @brief Board configuration preset for Waveshare ESP32-S3-Touch-LCD-1.85C V2.
  *
+ * Docs: https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.85C
+ *
  * Optional managed-component drivers (esp_io_expander_tca9554, esp_lcd_st77916,
  * esp_lcd_touch_cst816s) are guarded with __has_include so projects only need to
  * require the peripherals they actually use.
@@ -157,6 +159,8 @@ struct Waveshare185CV2 : detail::Defaults {
     static constexpr gpio_num_t PIN_BCK = GPIO_NUM_48;       // I2S Bit Clock
 
     // --- Waveshare ESP32-S3-Touch-LCD-1.85C V2 (ES7210 4-slot TDM + Hardware AEC) ---
+    static constexpr uint8_t SPEAKER_I2C_ADDRESS = 0x18;  // ES8311 DAC
+    static constexpr uint8_t MIC_I2C_ADDRESS = 0x40;      // ES7210 ADC
     static constexpr uint8_t RX_TDM_SLOTS = 4;          // 4 x 16-bit slots -> 64 * fs BCLK
     static constexpr uint16_t RX_TDM_SLOT_MASK = 0x0F;  // Active slots 0..3 (0 = auto-enable all)
   };
@@ -174,6 +178,8 @@ struct Waveshare185CV2 : detail::Defaults {
     static constexpr gpio_num_t PIN_EXT13 = GPIO_NUM_13;
 
     // J9 Secondary Header Pins
+    // WARNING: On the N16R8 (Octal PSRAM) variant, GPIO 33-37 are occupied by
+    // internal OPI PSRAM and cannot be used as general-purpose GPIOs.
     static constexpr gpio_num_t PIN_HDR_33 = GPIO_NUM_33;
     static constexpr gpio_num_t PIN_HDR_34 = GPIO_NUM_34;
     static constexpr gpio_num_t PIN_HDR_35 = GPIO_NUM_35;
@@ -210,7 +216,7 @@ static_assert(GPIO_NUM_19 == Waveshare185CV2::Usb::PIN_USB_DM);              // 
 static_assert(GPIO_NUM_20 == Waveshare185CV2::Usb::PIN_USB_DP);              // USB D+
 static_assert(GPIO_NUM_21 == Waveshare185CV2::Display::PIN_CHIP_SELECT);     // Chip Select (CS)
 
-// woah where are 22-32?
+// (GPIO 22-25 do not exist on ESP32-S3; GPIO 26-32 are internal SPI Flash/PSRAM.)
 
 static_assert(GPIO_NUM_33 == Waveshare185CV2::Headers::PIN_HDR_33);
 static_assert(GPIO_NUM_34 == Waveshare185CV2::Headers::PIN_HDR_34);
