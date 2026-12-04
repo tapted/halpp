@@ -71,6 +71,7 @@ EspResult<Display::Config> init_spi_display(Display* instance) {
       .bits_per_pixel = config::Display::BITS_PER_PIXEL,
       .io_handle = io_handle,
       .owns_io_handle = true,
+      .owns_spi_bus = true,
   };
 }
 

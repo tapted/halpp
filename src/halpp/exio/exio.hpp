@@ -15,6 +15,7 @@ class Exio : public halpp::DefaultInstance<Exio> {
   ~Exio();
 
   EspResult<> init();
+  EspResult<> reset();
 
   // pins: bitwise OR of IO_EXPANDER_PIN_NUM_XXX values.
   EspResult<> set_pins_mode(uint32_t pin_num_mask, esp_io_expander_dir_t dir);

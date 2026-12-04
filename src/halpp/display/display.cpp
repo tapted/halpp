@@ -17,6 +17,9 @@
 #include "halpp/display/generic_display.hpp"  // needed for the default in config_defaults.hpp
 #include "halpp/display/i2c_init.hpp"
 #include "halpp/display/spi_init.hpp"
+#if __has_include(<esp_io_expander.h>)
+#include "halpp/exio/exio.hpp"
+#endif
 
 static constexpr char TAG[] = "halpp::Display";
 
@@ -66,9 +69,55 @@ Display& Display::instance() {
   return *inst;
 }
 
+EspResult<> Display::trigger_hardware_reset() {
+#if __has_include(<esp_io_expander.h>)
+  constexpr uint32_t reset_mask = config::Touch::PIN_MASK_RESET | config::Display::PIN_MASK_RESET;
+  if constexpr (reset_mask != 0) {
+    if (EspError err = Exio::init_default()) {
+      return err.log(TAG, "Failed to initialize EXIO for hardware reset");
+    }
+    Exio& exio = Exio::default_instance();
+
+    // Pull reset lines LOW simultaneously
+    if (EspError err = exio.write_pins(reset_mask, 0x00)) return err;
+
+    // Wait the required 10ms hardware reset pulse
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    // Push reset lines HIGH to wake up the chips
+    if (EspError err = exio.write_pins(reset_mask, reset_mask)) return err;
+
+    // Mark the future time when the 120ms hardware boot finishes
+    hardware_ready_time_us_ = esp_timer_get_time() + (120ULL * 1000ULL);
+  }
+#endif
+  return ESP_OK;
+}
+
+void Display::wait_for_hardware_ready() {
+#if __has_include(<esp_io_expander.h>)
+  constexpr uint32_t reset_mask = config::Touch::PIN_MASK_RESET | config::Display::PIN_MASK_RESET;
+  if constexpr (reset_mask != 0) {
+    if (hardware_ready_time_us_ == 0) {
+      trigger_hardware_reset().log_error(TAG, "Hardware reset failed");
+    }
+    uint64_t now = esp_timer_get_time();
+    if (now < hardware_ready_time_us_) {
+      uint32_t remaining_ms = static_cast<uint32_t>((hardware_ready_time_us_ - now) / 1000);
+      ESP_LOGI(TAG, "Yielding for %lu ms while screen wakes up...", remaining_ms);
+      vTaskDelay(pdMS_TO_TICKS(remaining_ms));
+    } else {
+      ESP_LOGI(TAG, "Screen hardware already ready, proceeding with init...");
+    }
+  }
+#endif
+}
+
 EspResult<> Display::init_default() {
   auto& inst = instance();
   if (inst.is_initialized()) return ESP_OK;
+
+  inst.wait_for_hardware_ready();
 
   if constexpr (config::Display::I2C_ADDRESS != 0x00) {
     auto config = init_i2c_display(&inst);
@@ -255,6 +304,14 @@ EspResult<> Display::reset() {
     if (final_err == ESP_OK) final_err = io_err;
     config_.io_handle = nullptr;
   }
+
+  if (config_.owns_spi_bus) {
+    esp_err_t spi_err = spi_bus_free(config::SpiBus::SPI_HOST);
+    if (final_err == ESP_OK) final_err = spi_err;
+    config_.owns_spi_bus = false;
+  }
+
+  hardware_ready_time_us_ = 0;
 
   return final_err;
 }

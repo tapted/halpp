@@ -26,13 +26,19 @@ EspResult<> Exio::init() {
 }
 
 Exio::~Exio() {
-  if (!io_handle_) return;
+  reset().log_error(TAG, "Failed to delete EXIO device");
+}
 
-  if (EspError err = esp_io_expander_del(io_handle_)) {
-    err.log(TAG, "Failed to delete EXIO device");
-  } else {
-    ESP_LOGI(TAG, "EXIO deinitialized");
+EspResult<> Exio::reset() {
+  if (!io_handle_) return ESP_OK;
+
+  esp_io_expander_handle_t handle = io_handle_;
+  io_handle_ = nullptr;
+  if (EspError err = esp_io_expander_del(handle)) {
+    return err.log(TAG, "Failed to delete EXIO device");
   }
+  ESP_LOGI(TAG, "EXIO deinitialized");
+  return ESP_OK;
 }
 
 EspResult<> Exio::set_pins_mode(uint32_t pin_num_mask, esp_io_expander_dir_t dir) {

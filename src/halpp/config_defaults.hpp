@@ -4,6 +4,7 @@
 #include <driver/i2s_types.h>
 #include <esp_lcd_panel_dev.h>
 #include <esp_lcd_types.h>
+#include <hal/adc_types.h>
 #include <hal/i2s_types.h>
 #include <hal/ledc_types.h>
 #include <hal/spi_types.h>
@@ -70,6 +71,13 @@ struct SharedDefaults {
     static constexpr auto NEW_EXIO_FUNC = not_supported_io_expander_func;
     static constexpr uint8_t I2C_ADDRESS = 0x20;  // Default I2C address for TCA9554
   };
+  struct Battery {
+    static constexpr adc_unit_t ADC_UNIT = ADC_UNIT_1;
+    static constexpr adc_channel_t ADC_CHANNEL = ADC_CHANNEL_7;
+    static constexpr adc_atten_t ADC_ATTEN = ADC_ATTEN_DB_12;
+    static constexpr float VOLTAGE_DIVIDER = 3.0f;
+    static constexpr float MEASUREMENT_OFFSET = 1.0f;
+  };
   struct Display {
     using DisplayType = halpp::GenericDisplay;
     static constexpr uint16_t WIDTH = 128;
@@ -79,6 +87,7 @@ struct SharedDefaults {
     static constexpr gpio_num_t PIN_TEARING_EFFECT = GPIO_NUM_NC;  // Tearing Effect (TE)
     static constexpr gpio_num_t PIN_DATA_COMMAND = GPIO_NUM_NC;    // Data/Command (DC)
     static constexpr gpio_num_t PIN_RESET = GPIO_NUM_NC;           // Reset (RST)
+    static constexpr uint32_t PIN_MASK_RESET = 0;                  // EXIO reset pin bitmask
     static constexpr gpio_num_t PIN_BACKLIGHT_PWM = GPIO_NUM_NC;   // Backlight PWM control
 
     static constexpr uint8_t I2C_ADDRESS = 0x00;  // Set to init an i2c display e.g. 0x3C (SSD1306)
@@ -116,6 +125,7 @@ struct SharedDefaults {
   struct Touch {
     static constexpr uint8_t I2C_ADDRESS = 0x15;              // Default I2C address for CST816S
     static constexpr gpio_num_t PIN_INTERRUPT = GPIO_NUM_NC;  // Touch interrupt pin
+    static constexpr uint32_t PIN_MASK_RESET = 0;             // EXIO reset pin bitmask
   };
   struct Display7Seg {
     static constexpr uint8_t I2C_ADDRESS = 0x70;  // Default I2C address for HT16K33

@@ -38,7 +38,12 @@ class Display : public DisplayBase {
     uint8_t bits_per_pixel = 0;
     esp_lcd_panel_io_handle_t io_handle = nullptr;
     bool owns_io_handle = false;
+    bool owns_spi_bus = false;
   };
+
+  /** Optional: call early before init_default() to overlap the 120ms EXIO reset wait with other boot work. */
+  EspResult<> trigger_hardware_reset();
+  void wait_for_hardware_ready();
 
   bool is_initialized() const { return panel_handle_ != nullptr; }
   bool is_lvgl_flushing() const { return is_flushing_; }
@@ -100,6 +105,7 @@ class Display : public DisplayBase {
   SemaphoreHandle_t flush_sem_ = nullptr;
   bool next_flush_is_last_ = false;
   bool is_flushing_ = false;
+  uint64_t hardware_ready_time_us_ = 0;
 
   // Non-copyable, non-movable, so we can pass `this` as user_ctx.
   Display(const Display&) = delete;

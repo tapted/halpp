@@ -89,19 +89,23 @@ EspResult<void> Touch::begin(TouchInitFn driver_init_fn, void (*on_screen_touche
   return ESP_OK;
 }
 
-void Touch::reset() {
+EspResult<> Touch::reset() {
+  esp_err_t final_err = ESP_OK;
   if (lv_indev_) {
     lv_indev_delete(lv_indev_);
     lv_indev_ = nullptr;
   }
   if (touch_handle_) {
-    esp_lcd_touch_del(touch_handle_);
+    esp_err_t err = esp_lcd_touch_del(touch_handle_);
+    if (final_err == ESP_OK) final_err = err;
     touch_handle_ = nullptr;
   }
   if (io_handle_) {
-    esp_lcd_panel_io_del(io_handle_);
+    esp_err_t err = esp_lcd_panel_io_del(io_handle_);
+    if (final_err == ESP_OK) final_err = err;
     io_handle_ = nullptr;
   }
+  return final_err;
 }
 
 void Touch::maybe_indev_read() {
