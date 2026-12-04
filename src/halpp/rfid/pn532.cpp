@@ -91,8 +91,16 @@ EspResult<> Pn532::begin() {
     };
     gpio_config(&io_conf);
 
-    gpio_install_isr_service(0);
-    gpio_isr_handler_add(irq_pin_, gpio_isr_handler, this);
+    esp_err_t err = gpio_isr_handler_add(irq_pin_, gpio_isr_handler, this);
+    if (err == ESP_ERR_INVALID_STATE) {
+      err = gpio_install_isr_service(0);
+      if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+        err = gpio_isr_handler_add(irq_pin_, gpio_isr_handler, this);
+      }
+    }
+    if (EspError isr_err = err) {
+      return isr_err.log(TAG, "Failed to add ISR handler for IRQ GPIO");
+    }
   }
 
   if (rstpdn_pin_ != GPIO_NUM_NC) {
