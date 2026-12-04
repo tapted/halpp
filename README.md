@@ -77,17 +77,103 @@ Make sure your top-level project `CMakeLists.txt` initializes the project normal
 cmake_minimum_required(VERSION 3.22)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(your_project_name)
-
 ```
+
+### 3. Configure Your Board (`hal/board.hpp`)
+
+`halpp` uses zero-overhead compile-time configuration discovered automatically via `#include "halpp/config.hpp"`:
+
+```text
+halpp::detail::SharedDefaults         (portable defaults)
+  └─ halpp::detail::Defaults          (CONFIG_IDF_TARGET_* SoC defaults)
+       └─ halpp::boards::<Board>      (optional devkit preset in halpp/boards/)
+            └─ halpp::board::config   (your project's hal/board.hpp)
+```
+
+If a file named `hal/board.hpp` exists anywhere on your include path (for example `src/hal/board.hpp` or `main/hal/board.hpp`), `halpp/config.hpp` includes it and aliases `halpp::config` to `halpp::board::config`. If no `hal/board.hpp` is present, `halpp::config` falls back directly to `halpp::detail::Defaults`.
+
+#### Option A: Use a Built-In Board Preset Directly
+
+If your hardware matches a preset in [Board Presets (`src/halpp/boards/`)](src/halpp/boards/README.md) and you don't need any project-specific overrides:
+
+```cpp
+// main/hal/board.hpp
+#pragma once
+
+#include "halpp/boards/waveshare_185c_v2.hpp"
+
+namespace halpp::board {
+using config = boards::Waveshare185CV2;
+}  // namespace halpp::board
+```
+
+#### Option B: Extend a Board Preset with Project Overrides
+
+To override individual fields (such as a custom boot logo or audio sample rate), inherit from the preset and shadow only the nested structs you want to customize:
+
+```cpp
+// src/hal/board.hpp
+#pragma once
+
+#include "hal/display/board_display.hpp"
+#include "halpp/boards/waveshare_185c_v2.hpp"
+
+namespace halpp::board {
+struct config : boards::Waveshare185CV2 {
+  struct Display : Waveshare185CV2::Display {
+    static constexpr auto BOOT_LOGO_FUNC = draw_boot_logo;
+  };
+
+  struct Audio : Waveshare185CV2::Audio {
+    static constexpr uint32_t SAMPLE_RATE = 16000;
+    static constexpr uint32_t MIC_SAMPLE_RATE = 16000;
+  };
+};
+}  // namespace halpp::board
+```
+
+#### Option C: Define a Custom Board from Scratch
+
+For custom PCBs or unsupported devkits, inherit directly from `halpp::detail::Defaults` (from `halpp/config_defaults.hpp`) and override the peripherals you use:
+
+```cpp
+// src/hal/board.hpp
+#pragma once
+
+#include "halpp/config_defaults.hpp"
+
+namespace halpp::board {
+struct config : detail::Defaults {
+  struct I2CConfig : detail::Defaults::I2CConfig {
+    static constexpr gpio_num_t PIN_SDA = GPIO_NUM_11;
+    static constexpr gpio_num_t PIN_SCL = GPIO_NUM_10;
+  };
+};
+}  // namespace halpp::board
+```
+
+> **Note on optional components:** Board presets guard managed-component headers (such as `esp_lcd_st77916`, `esp_lcd_touch_cst816s`, and `esp_io_expander_tca9554`) with `#if __has_include(...)`, so you only need to list the components you actually use in `idf_component.yml` / `REQUIRES`. If your `CMakeLists.txt` lists `halpp` source files explicitly instead of globbing `deps/halpp/src/*.cpp`, remember to include any display vendor `.cpp` file referenced by your board preset (e.g., `display/vendors/st77916.cpp`).
 
 ## Directory Structure
 
-* `/src/halpp/` - The core HAL implementation headers and source files.
-* `/i2c/` - Safe RAII wrappers for the I2C Master bus and devices.
-* `/segmented/` - Drivers for segmented displays (e.g., HT16K33 Adafruit Backpacks).
-
-
-* `/src/README.md` - The detailed styling and architectural guide for the library.
+* `/src/halpp/` — Core HAL implementation headers and source files:
+  * `/boards/` — Reusable header-only devkit presets (see [Board Presets Index](src/halpp/boards/README.md)).
+  * `/display/` — `esp_lcd` + LVGL v9 display, backlight, touch, and `/display/vendors/` panel init tables.
+  * `/audio/` — I2S master, ES8311 DAC, ES7210 ADC, software mixer, AEC, and AGC.
+  * `/battery/` — ADC oneshot + calibration LiPo battery monitor.
+  * `/buzzer/` — Tickless LEDC passive buzzer & melody player (see [Buzzer Guide](src/halpp/buzzer/README.md)).
+  * `/core/` — `DefaultInstance<T>` CRTP singleton helper.
+  * `/exio/` — `esp_io_expander` I2C port expander wrapper.
+  * `/gpio/` — ISR + timer-debounced GPIO inputs.
+  * `/i2c/` — Safe RAII wrappers for the I2C Master bus and devices.
+  * `/ledc/` & `/led_strip/` — RAII LEDC timer/channel and RMT LED strip drivers.
+  * `/network/` — Wi-Fi, ESP-NOW, NetStack, and NTP client wrappers.
+  * `/rfid/` — PN532 NFC/RFID driver.
+  * `/rtc/` — PCF85063A real-time clock driver.
+  * `/segmented/` — Drivers for segmented displays (e.g., HT16K33 Adafruit Backpacks).
+  * `/system/` — Screen/radio/hibernate power management.
+* `/emulated/` — Desktop host shims (`halpp_emulated`) for SDL/unit-test builds without `#ifdef`s.
+* `/src/README.md` — Detailed styling and architectural guide for the library.
 
 ## License
 
