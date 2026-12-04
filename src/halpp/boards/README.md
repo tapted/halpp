@@ -9,6 +9,9 @@ This directory contains reusable, **header-only** board configuration presets fo
 | Board | SoC | Header & Struct | Key Hardware | Optional Components |
 | :--- | :--- | :--- | :--- | :--- |
 | **Waveshare ESP32-S3-Touch-LCD-1.85C V2** | ESP32-S3 | [`waveshare_185c_v2.hpp`](waveshare_185c_v2.hpp)<br/>`halpp::boards::Waveshare185CV2` | 360×360 round QSPI LCD (ST77916), CST816S capacitive touch, TCA9554 I2C EXIO, ES8311 speaker + ES7210 4-slot TDM mic w/ AEC, PCF85063A RTC, 1-wire SDIO SD card, 1S LiPo ADC divider | `esp_lcd_st77916` (+ `display/vendors/st77916.cpp`), `esp_lcd_touch_cst816s`, `esp_io_expander_tca9554` |
+| **Waveshare ESP32-C6-LCD-1.47** | ESP32-C6 | [`waveshare_c6_lcd_147.hpp`](waveshare_c6_lcd_147.hpp)<br/>`halpp::boards::WaveshareC6Lcd147` | 1.47″ 172×320 ST7789 SPI TFT LCD (`X_GAP=34`), SPI MicroSD slot (shared bus), WS2812 RGB LED (`GPIO 8`), breakout I2C (`GPIO 18/19`) | `esp_lcd` (built-in `st7789`), `led_strip` |
+| **Seeed Studio XIAO ESP32-C3** | ESP32-C3 | [`seeed_xiao_esp32c3.hpp`](seeed_xiao_esp32c3.hpp)<br/>`halpp::boards::SeeedXiaoEsp32C3` | Minimal 11-pin edge breakout (`D0`–`D10` / `A0`–`A3` aliases), silkscreen I2C (`D4`/`D5`), SPI (`D8`–`D10`), UART0 (`D6`/`D7`), native USB (`GPIO 18/19`) | None |
+| **ESP32-S3-DevKitC-1 (Generic)** | ESP32-S3 | [`esp32s3_devkitc.hpp`](esp32s3_devkitc.hpp)<br/>`halpp::boards::Esp32S3DevKitC` | Generic breadboard devkit: onboard WS2812 RGB LED (`GPIO 48` on v1.0), default FSPI IOMUX pins (`GPIO 9–14`), I2C (`GPIO 8/9`), native USB & UART0, strapping pins | `led_strip` (for onboard RGB LED) |
 
 ---
 
