@@ -65,7 +65,10 @@ EspResult<void> Touch::begin(TouchInitFn driver_init_fn, void (*on_screen_touche
       .x_max = Config::MAX_X,
       .y_max = Config::MAX_Y,
       .rst_gpio_num = GPIO_NUM_NC,
-      .int_gpio_num = config::Touch::PIN_INTERRUPT,
+      // Managed directly via GpioIsr below to avoid esp_lcd_touch calling
+      // gpio_install_isr_service(0) unconditionally (which spams ESP_LOGE when already installed)
+      // and wiping out the pin's pull-up configuration.
+      .int_gpio_num = GPIO_NUM_NC,
       .levels = {.reset = 0, .interrupt = 0},
       .flags =
           {
@@ -74,9 +77,7 @@ EspResult<void> Touch::begin(TouchInitFn driver_init_fn, void (*on_screen_touche
               .mirror_y = Config::MIRROR_Y,
           },
       .process_coordinates = nullptr,
-
-      // 2. Wire the ISR internally and pass 'this' context
-      .interrupt_callback = internal_isr_cb,
+      .interrupt_callback = nullptr,
       .user_data = this,
       .driver_data = nullptr,
   };
@@ -97,11 +98,21 @@ EspResult<void> Touch::begin(TouchInitFn driver_init_fn, void (*on_screen_touche
   lv_indev_set_user_data(lv_indev_, this);
   lv_indev_set_mode(lv_indev_, LV_INDEV_MODE_EVENT);
 
+  if constexpr (config::Touch::PIN_INTERRUPT != GPIO_NUM_NC) {
+    irq_.emplace(config::Touch::PIN_INTERRUPT);
+    if (EspError err = irq_->attach<&Touch::on_irq>(
+            {.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY}, this)) {
+      reset();
+      return err.log(TAG, "Failed to attach touch interrupt");
+    }
+  }
+
   ESP_LOGI(TAG, "Touch initialization complete.");
   return ESP_OK;
 }
 
 EspResult<> Touch::reset() {
+  irq_.reset();  // Detach interrupt first so the ISR cannot fire during teardown.
   esp_err_t final_err = ESP_OK;
   if (lv_indev_) {
     lv_indev_delete(lv_indev_);
@@ -166,17 +177,14 @@ void Touch::lvgl_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
   }
 }
 
-IRAM_ATTR void Touch::internal_isr_cb(esp_lcd_touch_handle_t tp) {
-  Touch* self = static_cast<Touch*>(tp->config.user_data);
-  if (!self) return;
-
+IRAM_ATTR void Touch::on_irq() {
   // 1. Set the internal flag to open the LVGL read gate
-  self->irq_fired_ = true;
+  irq_fired_ = true;
   if constexpr (config::lvgl::USE_MAIN_LOOP) {
-    if (self->task_pending_.exchange(true, std::memory_order_acq_rel)) return;  // Already scheduled
-    main_loop.push<&Touch::maybe_indev_read>(self);
+    if (task_pending_.exchange(true, std::memory_order_acq_rel)) return;  // Already scheduled
+    main_loop.push<&Touch::maybe_indev_read>(this);
   } else {
-    if (self->on_screen_touched) self->on_screen_touched();
+    if (on_screen_touched) on_screen_touched();
   }
 }
 }  // namespace halpp::display
