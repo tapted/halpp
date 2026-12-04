@@ -4,6 +4,7 @@
 #include <soc/gpio_num.h>
 
 #include "espbase/esp_result.hpp"
+#include "espbase/gpio.hpp"
 
 struct tmrTimerControl;
 typedef struct tmrTimerControl* TimerHandle_t;
@@ -24,20 +25,20 @@ class DebouncedInput {
     void* ctx = nullptr;
   };
 
-  explicit constexpr DebouncedInput(gpio_num_t pin) : pin_(pin) {}
+  explicit constexpr DebouncedInput(gpio_num_t pin) : isr_(pin) {}
   ~DebouncedInput();
 
   EspResult<> begin(Config config);
 
   // Manual read capability
-  bool get_level() const;
+  bool get_level() const { return isr_.level(); }
 
  private:
-  gpio_num_t pin_;
   void (*on_changed_)(bool state, void* ctx) = nullptr;
   void* ctx_ = nullptr;
   TimerHandle_t debounce_timer_ = nullptr;
-  bool isr_installed_ = false;
+  // Declared after debounce_timer_ so ISR teardown always precedes timer deletion.
+  GpioIsr isr_;
 
   // Track the last known stable state to prevent phantom callbacks
   bool last_stable_state_ = false;
@@ -47,8 +48,8 @@ class DebouncedInput {
   DebouncedInput(DebouncedInput&&) = delete;
   DebouncedInput& operator=(DebouncedInput&&) = delete;
 
-  // The hardware-context ISR (Must be static, must be in IRAM)
-  static void IRAM_ATTR isr_handler(void* arg);
+  // The hardware-context ISR (defined with IRAM_ATTR in .cpp)
+  void on_isr();
 
   // The software-context timer callback
   static void timer_callback(TimerHandle_t xTimer);

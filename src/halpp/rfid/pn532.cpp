@@ -1,7 +1,6 @@
 #include "halpp/rfid/pn532.hpp"
 
 #include <algorithm>
-#include <driver/gpio.h>
 #include <mutex>
 
 #include "espbase/main_loop.hpp"
@@ -38,10 +37,6 @@ static constexpr uint8_t PN532_PN532TOHOST = 0xD5;
 static constexpr uint32_t PN532_CLOCK_SPEED = 100000;
 static constexpr std::array<uint8_t, 6> PN532_ACK = {0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00};
 
-Pn532::~Pn532() {
-  if (irq_pin_ != GPIO_NUM_NC) gpio_isr_handler_remove(irq_pin_);
-}
-
 EspResult<> Pn532::init_default(uint8_t i2c_address, gpio_num_t irq_pin, gpio_num_t rstpdn_pin) {
   std::lock_guard<std::mutex> lock(default_mutex());
   if (default_optional()) return ESP_OK;
@@ -57,22 +52,22 @@ EspResult<> Pn532::init_default(uint8_t i2c_address, gpio_num_t irq_pin, gpio_nu
 }
 
 EspResult<> Pn532::hardware_reset() {
-  if (rstpdn_pin_ == GPIO_NUM_NC) return ESP_ERR_NOT_SUPPORTED;
+  if (!rstpdn_pin_) return ESP_ERR_NOT_SUPPORTED;
 
   // Configure pin if not done already
-  gpio_reset_pin(rstpdn_pin_);
-  gpio_set_direction(rstpdn_pin_, GPIO_MODE_OUTPUT);
+  rstpdn_pin_->reset();
+  rstpdn_pin_->set_direction(GPIO_MODE_OUTPUT);
 
-  gpio_hold_dis(rstpdn_pin_);  // Ensure it's not held from a prior light-sleep prevention.
+  rstpdn_pin_->hold_disable();  // Ensure it's not held from a prior light-sleep prevention.
 
-  gpio_set_level(rstpdn_pin_, 0);
+  rstpdn_pin_->set_level(false);
   vTaskDelay(pdMS_TO_TICKS(10));
 
   // Pull HIGH to boot up
-  gpio_set_level(rstpdn_pin_, 1);
+  rstpdn_pin_->set_level(true);
   vTaskDelay(pdMS_TO_TICKS(10));
 
-  gpio_hold_en(rstpdn_pin_);  // Keep the device alive during light sleep.
+  rstpdn_pin_->hold_enable();  // Keep the device alive during light sleep.
 
   // Re-initialize the chip state
   return wake_up();
@@ -81,29 +76,14 @@ EspResult<> Pn532::hardware_reset() {
 EspResult<> Pn532::begin() {
   if (!i2c_dev_) return ESP_ERR_INVALID_STATE;
 
-  if (irq_pin_ != GPIO_NUM_NC) {
-    gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << irq_pin_),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_NEGEDGE  // Fire when the line drops LOW
-    };
-    gpio_config(&io_conf);
-
-    esp_err_t err = gpio_isr_handler_add(irq_pin_, gpio_isr_handler, this);
-    if (err == ESP_ERR_INVALID_STATE) {
-      err = gpio_install_isr_service(0);
-      if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
-        err = gpio_isr_handler_add(irq_pin_, gpio_isr_handler, this);
-      }
-    }
-    if (EspError isr_err = err) {
-      return isr_err.log(TAG, "Failed to add ISR handler for IRQ GPIO");
+  if (irq_) {
+    if (EspError err = irq_->attach<&Pn532::on_irq>(
+            {.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY}, this)) {
+      return err.log(TAG, "Failed to configure IRQ GPIO");
     }
   }
 
-  if (rstpdn_pin_ != GPIO_NUM_NC) {
+  if (rstpdn_pin_) {
     ESP_LOGI(TAG, "Hardware Reset pin configured. Power-cycling PN532...");
     return hardware_reset();
   }
@@ -112,22 +92,21 @@ EspResult<> Pn532::begin() {
   return wake_up();
 }
 
-void IRAM_ATTR Pn532::gpio_isr_handler(void* arg) {
-  Pn532* inst = static_cast<Pn532*>(arg);
-  if (!inst->task_pending_) {
-    inst->task_pending_ = true;
-    main_loop.push<&Pn532::process_tag_response_from_interrupt>(inst);
+void IRAM_ATTR Pn532::on_irq() {
+  if (!task_pending_) {
+    task_pending_ = true;
+    main_loop.push<&Pn532::process_tag_response_from_interrupt>(this);
   }
 }
 
 void Pn532::start_passive_target_read() {
-  if (irq_pin_ == GPIO_NUM_NC) {
+  if (!irq_) {
     ESP_LOGW(TAG, "IRQ pin not configured. Cannot start passive target read.");
     return;
   }
 
   // 1. Ensure ISR is off so the ACK doesn't trigger a false positive
-  gpio_intr_disable(irq_pin_);
+  irq_->disable();
   scanning_ = false;
 
   // 2. Write command
@@ -138,7 +117,7 @@ void Pn532::start_passive_target_read() {
   }
   // 4. Command was accepted. Arm the ISR for the actual tag response!
   scanning_ = true;
-  gpio_intr_enable(irq_pin_);
+  irq_->enable();
 }
 
 EspResult<> Pn532::process_tag_response(bool poll_mode) {
@@ -151,7 +130,7 @@ EspResult<> Pn532::process_tag_response(bool poll_mode) {
     consecutive_fails_++;
 
     // If we fail 10 times in a row (~500ms of polling), the bus is dead.
-    if (consecutive_fails_ >= 10 && rstpdn_pin_ != GPIO_NUM_NC) {
+    if (consecutive_fails_ >= 10 && rstpdn_pin_) {
       ESP_LOGE(TAG, "I2C Deadlock detected! Executing hardware reset via RSTPDN pin...");
 
       hardware_reset();

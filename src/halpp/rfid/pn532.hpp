@@ -2,10 +2,12 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <soc/gpio_num.h>
 #include <span>
 
 #include "espbase/esp_result.hpp"
+#include "espbase/gpio.hpp"
 #include "halpp/core/default_instance.hpp"
 #include "halpp/i2c/i2c_device.hpp"
 
@@ -18,9 +20,12 @@ class Pn532 : public DefaultInstance<Pn532> {
 
   explicit Pn532(I2CDevice device = I2CDevice{}, gpio_num_t irq_pin = GPIO_NUM_NC,
                  gpio_num_t rstpdn_pin = GPIO_NUM_NC)
-      : i2c_dev_(std::move(device)), irq_pin_(irq_pin), rstpdn_pin_(rstpdn_pin) {}
+      : i2c_dev_(std::move(device)) {
+    if (irq_pin != GPIO_NUM_NC) irq_.emplace(irq_pin);
+    if (rstpdn_pin != GPIO_NUM_NC) rstpdn_pin_.emplace(rstpdn_pin);
+  }
 
-  ~Pn532();
+  ~Pn532() = default;
 
   static EspResult<> init_default(uint8_t i2c_address = I2C_ADDRESS_DEFAULT,
                                   gpio_num_t irq_pin = GPIO_NUM_NC,
@@ -45,16 +50,16 @@ class Pn532 : public DefaultInstance<Pn532> {
 
  private:
   I2CDevice i2c_dev_{};
-  gpio_num_t irq_pin_ = GPIO_NUM_NC;
-  gpio_num_t rstpdn_pin_ = GPIO_NUM_NC;
+  std::optional<GpioIsr> irq_;
+  std::optional<GpioPin> rstpdn_pin_;
   int consecutive_fails_ = 0;
   void* on_tag_ctx_ = nullptr;
   TagCallback on_tag_cb_ = nullptr;
   volatile bool task_pending_ = false;  // Avoid posting multiple tasks to the main loop.
   volatile bool scanning_ = false;      // Volatile as it is checked/modified near ISR boundaries
 
-  // ISR and Main Loop Thunks
-  static void IRAM_ATTR gpio_isr_handler(void* arg);
+  // ISR and Main Loop Thunks (defined with IRAM_ATTR in .cpp)
+  void on_irq();
   EspResult<> process_tag_response(bool poll_mode);
   EspResult<> set_infinite_retries();
 
