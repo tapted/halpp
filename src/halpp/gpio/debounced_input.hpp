@@ -19,7 +19,7 @@ class DebouncedInput {
     // Useful for buttons or sensors without hardware pullups
     gpio_pull_mode_t pull_mode = GPIO_FLOATING;
 
-    // Invoked on the main task stack when the pin settles
+    // Invoked on the FreeRTOS timer task when the pin settles
     void (*on_changed)(bool state, void* ctx) = nullptr;
     void* ctx = nullptr;
   };

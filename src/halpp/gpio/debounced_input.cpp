@@ -1,13 +1,18 @@
 #include "debounced_input.hpp"
 
+#include <algorithm>
 #include <driver/gpio.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/timers.h>
 
+static constexpr char TAG[] = "DebouncedInput";
+
 namespace halpp::gpio {
 
 EspResult<> DebouncedInput::begin(Config config) {
+  if (isr_installed_) return ESP_OK;
+
   on_changed_ = config.on_changed;
   ctx_ = config.ctx;
 
@@ -24,23 +29,37 @@ EspResult<> DebouncedInput::begin(Config config) {
           ? GPIO_PULLDOWN_ENABLE
           : GPIO_PULLDOWN_DISABLE;
   io_conf.intr_type = config.intr_type;
-  gpio_config(&io_conf);
+  if (EspError err = gpio_config(&io_conf)) {
+    return err.log(TAG, "Failed to configure GPIO");
+  }
 
-  // 2. Create the FreeRTOS Timer
-  // We pass 'this' into the timer ID field so the static callback can resolve the instance
-  debounce_timer_ = xTimerCreate("debounce_tmr", pdMS_TO_TICKS(config.debounce_ms),
+  // Seed initial baseline before enabling the ISR to avoid a race with the first edge.
+  last_stable_state_ = get_level();
+
+  // 2. Create the FreeRTOS Timer (period must be >= 1 tick)
+  TickType_t debounce_ticks = std::max<TickType_t>(1, pdMS_TO_TICKS(config.debounce_ms));
+  debounce_timer_ = xTimerCreate("debounce_tmr", debounce_ticks,
                                  pdFALSE,  // One-shot mode
                                  this,     // Bind instance to Timer ID
                                  timer_callback);
+  if (!debounce_timer_) {
+    return EspError(ESP_ERR_NO_MEM).log(TAG, "Failed to create debounce timer");
+  }
 
-  // 3. Skip `gpio_install_isr_service(0)` here. Not the right place and will just pollutes logs.
-
-  // 4. Attach the pin to our static handler, passing 'this' as the argument
-  if (EspError err = gpio_isr_handler_add(pin_, isr_handler, this)) {
-    return err.log("DebouncedInput", "Failed to add ISR handler for GPIO");
+  // 3. Attach the pin to our static handler, installing the ISR service only if not yet installed.
+  esp_err_t err = gpio_isr_handler_add(pin_, isr_handler, this);
+  if (err == ESP_ERR_INVALID_STATE) {
+    err = gpio_install_isr_service(0);
+    if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+      err = gpio_isr_handler_add(pin_, isr_handler, this);
+    }
+  }
+  if (EspError isr_err = err) {
+    xTimerDelete(debounce_timer_, portMAX_DELAY);
+    debounce_timer_ = nullptr;
+    return isr_err.log(TAG, "Failed to add ISR handler for GPIO");
   }
   isr_installed_ = true;
-  last_stable_state_ = get_level();  // Seed the initial baseline state
   return ESP_OK;
 }
 
@@ -48,14 +67,14 @@ DebouncedInput::~DebouncedInput() {
   // Graceful teardown in reverse order of construction
   if (isr_installed_) {
     gpio_isr_handler_remove(pin_);
+    isr_installed_ = false;
   }
 
   if (debounce_timer_) {
     // Block up to portMAX_DELAY to ensure the timer is fully deleted from FreeRTOS memory
     xTimerDelete(debounce_timer_, portMAX_DELAY);
+    debounce_timer_ = nullptr;
   }
-
-  gpio_reset_pin(pin_);
 }
 
 bool DebouncedInput::get_level() const {
