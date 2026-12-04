@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -38,7 +39,11 @@ class DefaultInstance {
   }
 
   // The instance (unguarded) - caller must ensure it is initialized before use.
-  static T& default_instance() { return *default_optional(); }
+  static T& default_instance() {
+    auto& opt = default_optional();
+    assert(opt.has_value());
+    return *opt;
+  }
 
   static T& autoinit_instance() {
     init_default();
@@ -50,34 +55,35 @@ class DefaultInstance {
   static EspResult<> deinit_default() {
     std::lock_guard<std::mutex> lock(default_mutex());
     EspResult<> result = ESP_OK;
-    if (default_optional()) {
-      result = default_optional()->reset();
-      default_optional().reset();
+    auto& opt = default_optional();
+    if (opt) {
+      result = opt->reset();
+      opt.reset();
     }
     return result;
   }
 
  protected:
-  constexpr DefaultInstance() = default;
-
   // Path A: Factory Initialization (e.g., LedStrip::create_rmt -> std::move)
   static EspResult<> set_default_instance(std::lock_guard<std::mutex>&, T&& obj) {
-    if (default_optional()) return ESP_ERR_INVALID_STATE;
+    auto& opt = default_optional();
+    if (opt) return ESP_ERR_INVALID_STATE;
     ShutdownRegistry::register_fn(
         [] { T::deinit_default().log_error("default_instance", __PRETTY_FUNCTION__); });
-    default_optional() = std::move(obj);
+    opt = std::move(obj);
     return ESP_OK;
   }
 
   // Path B: Emplace & Initialize (e.g., Display, I2C7Seg). Lock must be held.
   template <typename... Args>
   static T& emplace_default_instance(std::lock_guard<std::mutex>&, Args&&... args) {
-    if (!default_optional()) {
-      default_optional().emplace(std::forward<Args>(args)...);
+    auto& opt = default_optional();
+    if (!opt) {
+      opt.emplace(std::forward<Args>(args)...);
       ShutdownRegistry::register_fn(
           [] { T::deinit_default().log_error("default_instance", __PRETTY_FUNCTION__); });
     }
-    return *default_optional();
+    return *opt;
   }
 
   static std::optional<T>& default_optional() {
@@ -90,6 +96,9 @@ class DefaultInstance {
   }
 
  private:
+  friend T;
+  constexpr DefaultInstance() = default;
+
   // Disable copy construction and assignment to enforce singleton behavior.
   DefaultInstance(const DefaultInstance&) = delete;
   DefaultInstance& operator=(const DefaultInstance&) = delete;
