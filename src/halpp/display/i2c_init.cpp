@@ -37,10 +37,10 @@ EspResult<Display::Config> init_i2c_display(Display* instance) {
 
   // Inject into the base class configuration. Note the bits_per_pixel!
   return Display::Config{
+      .io_handle = io_handle,
       .width = config::Display::WIDTH,
       .height = config::Display::HEIGHT,
       .bits_per_pixel = config::Display::BITS_PER_PIXEL,
-      .io_handle = io_handle,
       .owns_io_handle = true,
   };
 }

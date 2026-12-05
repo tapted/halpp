@@ -33,10 +33,10 @@ class Display : public DisplayBase {
   virtual ~Display() { reset(); }
 
   struct Config {
+    esp_lcd_panel_io_handle_t io_handle = nullptr;
     uint16_t width = 0;
     uint16_t height = 0;
     uint8_t bits_per_pixel = 0;
-    esp_lcd_panel_io_handle_t io_handle = nullptr;
     bool owns_io_handle = false;
     bool owns_spi_bus = false;
   };
@@ -101,11 +101,11 @@ class Display : public DisplayBase {
   lv_display_t* lv_display_ = nullptr;
 
  private:
+  uint64_t hardware_ready_time_us_ = 0;
   // Synchronization primitives for direct-display operations.
   SemaphoreHandle_t flush_sem_ = nullptr;
   bool next_flush_is_last_ = false;
   bool is_flushing_ = false;
-  uint64_t hardware_ready_time_us_ = 0;
 
   // Non-copyable, non-movable, so we can pass `this` as user_ctx.
   Display(const Display&) = delete;

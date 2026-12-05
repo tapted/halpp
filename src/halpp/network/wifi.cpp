@@ -81,6 +81,9 @@ void WifiSta::start(const WifiConfig& config) {
 }
 
 EspResult<std::string> WifiSta::perform_background_init() {
+  // 0. Ensure LwIP / esp_netif is initialized (safe/idempotent if NetStack::start(false) was used)
+  if (EspError err = esp_netif_init()) return err.log(TAG, "esp_netif_init");
+
   // 1. Create the Station Netif
   netif_sta_ = esp_netif_create_default_wifi_sta();
   if (!netif_sta_) return ESP_ERR_NO_MEM;

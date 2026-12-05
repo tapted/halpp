@@ -93,7 +93,7 @@ EspResult<void> GenericDisplay::begin() {
       .data_endian = config::Display::DATA_ENDIAN,
       .bits_per_pixel = config::Display::BITS_PER_PIXEL,
       .reset_gpio_num = config::Display::PIN_RESET,
-      .vendor_config = config::Display::VENDOR_CONFIG,
+      .vendor_config = const_cast<void*>(config::Display::VENDOR_CONFIG),
       .flags =
           {
               .reset_active_high = 0,

@@ -15,11 +15,13 @@ class NetStack {
   NetStack(NetStack&&) = delete;
   NetStack& operator=(NetStack&&) = delete;
 
-  EspResult<> start();
+  EspResult<> start(bool init_tcpip = true);
+  EspResult<> ensure_tcpip();
   void reset();
 
  private:
   bool initialized_ = false;
+  bool tcpip_initialized_ = false;
 };
 
 }  // namespace halpp

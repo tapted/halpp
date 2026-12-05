@@ -115,7 +115,7 @@ struct Waveshare185CV2 : detail::Defaults {
 
 #if __has_include(<esp_lcd_st77916.h>)
     static constexpr auto NEW_PANEL_FUNC = esp_lcd_new_panel_st77916;
-    static constexpr void* VENDOR_CONFIG = &display::vendors::st77916_waveshare_185c_config;
+    static constexpr const void* VENDOR_CONFIG = &display::vendors::st77916_waveshare_185c_config;
 #endif
     static constexpr bool SKIP_RESET = true;  // Reset is done via EXIO, not GPIO.
     static constexpr bool INVERT_COLORS = true;

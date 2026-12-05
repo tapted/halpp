@@ -103,7 +103,7 @@ struct SharedDefaults {
     static constexpr lcd_rgb_data_endian_t DATA_ENDIAN = LCD_RGB_DATA_ENDIAN_BIG;
     static constexpr auto NEW_PANEL_FUNC = not_supported_new_panel_func;
     static constexpr auto BOOT_LOGO_FUNC = draw_default_boot_logo;
-    static constexpr void* VENDOR_CONFIG = nullptr;  // Vendor-specific configuration, if needed
+    static constexpr const void* VENDOR_CONFIG = nullptr;  // Vendor-specific configuration, if needed
 
     // Skip hardware reset during initialization (e.g., if reset is done via EXIO, not GPIO).
     static constexpr bool SKIP_RESET = false;
