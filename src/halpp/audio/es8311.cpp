@@ -21,7 +21,7 @@ constexpr uint32_t ES8311_MCLK_RATIO = 256;
 constexpr uint32_t ES8311_MIN_SAMPLE_RATE_HZ = 8000;
 constexpr uint32_t ES8311_MAX_SAMPLE_RATE_HZ = 96000;
 constexpr uint32_t ES8311_RESET_DELAY_MS = 20;
-constexpr uint32_t ES8311_STABILIZE_DELAY_MS = 20;
+constexpr uint32_t ES8311_STABILIZE_DELAY_MS = 60;
 
 // Reset & State Machine Registers
 constexpr uint8_t ES8311_RESET_REG00 = 0x00;  // Reset digital, CSM, clock manager
