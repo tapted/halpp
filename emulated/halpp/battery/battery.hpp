@@ -13,7 +13,6 @@ class Battery : public DefaultInstance<Battery> {
   ~Battery() = default;
 
   EspResult<> init() { return ESP_OK; }
-  EspResult<> reset() { return ESP_OK; }
   bool is_initialized() const { return true; }
 
   EspResult<float> read_voltage() { return 4.2f; }

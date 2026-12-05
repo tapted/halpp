@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cassert>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -41,7 +41,7 @@ class DefaultInstance {
   // The instance (unguarded) - caller must ensure it is initialized before use.
   static T& default_instance() {
     auto& opt = default_optional();
-    assert(opt.has_value());
+    if (!opt) std::abort();
     return *opt;
   }
 
