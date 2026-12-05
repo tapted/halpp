@@ -11,6 +11,7 @@
 #include <optional>
 
 #include "espbase/main_loop_task.hpp"
+#include "espbase/pm_lock.hpp"
 #include "espbase/yielding_task.hpp"
 #include "halpp/config.hpp"
 #include "halpp/display/custom_rgb565_swap.hpp"
@@ -35,6 +36,7 @@ using LVGLTaskType = std::conditional_t<  //
     YieldingTask<int> >;
 
 static constinit LVGLTaskType lvgl_task;
+static constinit PmLock lvgl_cpu_lock{PmLock::CpuFreqMax};
 static constinit auto lvgl_task_config = []() {
   if constexpr (LVGLConfig::USE_MAIN_LOOP) {
     return MainLoopTaskConfig{.name = "lvgl_task"};
@@ -50,6 +52,7 @@ static constinit auto lvgl_task_config = []() {
 
 static void (*on_screen_timer_tick)() = nullptr;
 static std::optional<uint32_t> lvgl_step_function(LVGLTaskType&) {
+  ScopedPmLock cpu_boost(lvgl_cpu_lock);
   std::lock_guard lock(lvgl_mutex);
 
   if (on_screen_timer_tick) on_screen_timer_tick();
@@ -287,6 +290,7 @@ EspResult<> Display::init_lvgl(void (*on_screen_timer_tick_cb)()) {
 
   ESP_LOGI(TAG, "LVGL 9 Display initialized (Buffer: %zu bytes)", buffer_bytes);
 
+  lvgl_cpu_lock.enable(true, "lvgl_cpu");
   lvgl_task.start(lvgl_task_config, nullptr, lvgl_step_function);
   return ESP_OK;
 }

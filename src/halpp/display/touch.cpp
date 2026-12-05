@@ -107,12 +107,14 @@ EspResult<void> Touch::begin(TouchInitFn driver_init_fn, void (*on_screen_touche
     }
   }
 
+  cpu_lock_.enable(true, "touch_cpu");
   ESP_LOGI(TAG, "Touch initialization complete.");
   return ESP_OK;
 }
 
 EspResult<> Touch::reset() {
   irq_.reset();  // Detach interrupt first so the ISR cannot fire during teardown.
+  cpu_lock_.enable(false);
   esp_err_t final_err = ESP_OK;
   if (lv_indev_) {
     lv_indev_delete(lv_indev_);
@@ -134,6 +136,7 @@ EspResult<> Touch::reset() {
 void Touch::maybe_indev_read() {
   task_pending_.store(false, std::memory_order_release);
   if (lv_indev_ && (irq_fired_ || is_touching_)) {
+    ScopedPmLock cpu_boost(cpu_lock_);
     halpp::Display::Guard lock;
     lv_indev_read(lv_indev_);
     if (on_screen_touched) on_screen_touched();

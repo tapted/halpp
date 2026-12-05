@@ -9,6 +9,7 @@
 
 #include "espbase/esp_result.hpp"
 #include "espbase/gpio.hpp"
+#include "espbase/pm_lock.hpp"
 #include "halpp/core/default_instance.hpp"
 
 typedef struct esp_lcd_panel_io_t* esp_lcd_panel_io_handle_t;
@@ -57,6 +58,7 @@ class Touch : public halpp::DefaultInstance<Touch> {
   esp_lcd_touch_handle_t touch_handle_ = nullptr;
   lv_indev_t* lv_indev_ = nullptr;
   std::optional<GpioIsr> irq_;
+  PmLock cpu_lock_{PmLock::CpuFreqMax};
   void (*on_screen_touched)() = nullptr;
 
   volatile bool irq_fired_ = false;
