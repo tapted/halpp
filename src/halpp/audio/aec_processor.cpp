@@ -1,7 +1,6 @@
 #include "halpp/audio/aec_processor.hpp"
 
 #include <cinttypes>
-#include <cmath>
 #include <cstring>
 #include <esp_aec.h>
 #include <esp_heap_caps.h>
@@ -170,32 +169,6 @@ EspResult<size_t> AecProcessor::read(int16_t* mono_samples, size_t max_samples,
   }
 
   aec_process(static_cast<aec_handle_t*>(aec_), mic_buf_, ref_buf_, out_buf_);
-  static uint32_t dbg_cnt = 0;
-  if (++dbg_cnt % 31 == 0) {
-    auto rms = [&](const int16_t* p) {
-      uint64_t s = 0;
-      for (size_t i = 0; i < frame_samples_; ++i) s += static_cast<uint64_t>(int32_t{p[i]} * p[i]);
-      return static_cast<uint32_t>(std::sqrt(static_cast<float>(s) / frame_samples_));
-    };
-    int16_t mn = 32767, mx = -32768;
-    int64_t sum = 0;
-    uint64_t s2_sq = 0;
-    for (size_t i = 0; i < frame_samples_; ++i) {
-      int16_t v = mic_buf_[i];
-      if (v < mn) mn = v;
-      if (v > mx) mx = v;
-      sum += v;
-      int32_t m2 = tdm_samples[i * stride + 2];
-      s2_sq += static_cast<uint64_t>(m2 * m2);
-    }
-    uint32_t mic2_rms =
-        static_cast<uint32_t>(std::sqrt(static_cast<float>(s2_sq) / frame_samples_));
-    ESP_LOGI(TAG,
-             "AEC RMS mic=%" PRIu32 " (min=%d max=%d mean=%ld) mic2=%" PRIu32 " ref=%" PRIu32
-             " out=%" PRIu32,
-             rms(mic_buf_), mn, mx, static_cast<long>(sum / frame_samples_), mic2_rms,
-             rms(ref_buf_), rms(out_buf_));
-  }
   std::memcpy(mono_samples, out_buf_, frame_samples_ * sizeof(int16_t));
   return frame_samples_;
 }
