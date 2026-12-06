@@ -34,7 +34,7 @@ static bool panel_off{false};
 static bool radio_sleeping{false};
 
 bool screen_sleeping{false};
-void (*disable_touch_on_screen_sleep_callback)() = nullptr;
+void (*set_touch_enabled_callback)(bool enabled) = nullptr;
 
 static void push_locks(PowerLock flags) {
   if (has_flag(flags, PowerLock::PreventScreenFade))
@@ -80,7 +80,7 @@ static void on_sleep_timeout() {
   }
 
   if (!screen_sleeping) {
-    if (disable_touch_on_screen_sleep_callback) disable_touch_on_screen_sleep_callback();
+    if (set_touch_enabled_callback) set_touch_enabled_callback(false);
 
     screen_sleeping = true;
     saved_backlight = Display::instance().get_backlight();
@@ -156,6 +156,8 @@ bool wake_up_screen(int8_t level) {
     // Phase 2: Fade the backlight back to its previous brightness
     uint8_t target_backlight = (level >= 0) ? level : saved_backlight;
     Display::instance().set_backlight(BacklightState::On, target_backlight, FADE_IN_TIME_MS);
+
+    if (set_touch_enabled_callback) set_touch_enabled_callback(true);
   }
 
   // 3. Reset the sleep, radio, and hibernate timers

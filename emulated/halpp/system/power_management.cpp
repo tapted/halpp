@@ -3,7 +3,7 @@
 namespace halpp {
 
 bool screen_sleeping = false;
-void (*disable_touch_on_screen_sleep_callback)() = nullptr;
+void (*set_touch_enabled_callback)(bool enabled) = nullptr;
 
 namespace {
 uint32_t current_timeout_ms = 30000;
@@ -17,6 +17,7 @@ void init_power_management() {
 bool wake_up_screen(int8_t /*level*/) {
   bool was_sleeping = screen_sleeping;
   screen_sleeping = false;
+  if (was_sleeping && set_touch_enabled_callback) set_touch_enabled_callback(true);
   return was_sleeping;
 }
 
@@ -29,7 +30,8 @@ void power_save_reset_timeout() {
 }
 
 void fade_screen_now() {
-  if (lock_count == 0) {
+  if (lock_count == 0 && !screen_sleeping) {
+    if (set_touch_enabled_callback) set_touch_enabled_callback(false);
     screen_sleeping = true;
   }
 }

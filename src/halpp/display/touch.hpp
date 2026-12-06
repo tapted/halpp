@@ -50,8 +50,8 @@ class Touch : public halpp::DefaultInstance<Touch> {
   // Forces LVGL to read the touch data if an event is pending
   void maybe_indev_read();
 
-  // Toggle this when the screen goes to sleep so inputs are ignored
-  void set_enabled(bool enabled) { is_enabled_ = enabled; }
+  // Toggle this when the screen goes to sleep so LVGL stops polling I2C and inputs are ignored
+  void set_enabled(bool enabled);
 
  private:
   esp_lcd_panel_io_handle_t io_handle_ = nullptr;

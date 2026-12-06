@@ -8,7 +8,7 @@ void deep_sleep_for_seconds(uint32_t seconds);
 namespace halpp {
 
 extern bool screen_sleeping;
-extern void (*disable_touch_on_screen_sleep_callback)();
+extern void (*set_touch_enabled_callback)(bool enabled);
 
 void init_power_management();
 

@@ -133,14 +133,49 @@ EspResult<> Touch::reset() {
   return final_err;
 }
 
+void Touch::set_enabled(bool enabled) {
+  halpp::Display::Guard lock;
+  is_enabled_ = enabled;
+  if (!lv_indev_) return;
+
+  lv_indev_enable(lv_indev_, enabled);
+  if (!enabled) {
+    // Pause the event-mode read timer in case sleep was triggered mid-touch so LVGL
+    // doesn't keep waking the CPU every LV_DEF_REFR_PERIOD while asleep.
+    if (lv_timer_t* timer = lv_indev_get_read_timer(lv_indev_)) {
+      lv_timer_pause(timer);
+    }
+    lv_indev_reset(lv_indev_, nullptr);
+    is_touching_ = false;
+    irq_fired_ = false;
+    ignore_until_release_ = false;
+  }
+}
+
 void Touch::maybe_indev_read() {
   task_pending_.store(false, std::memory_order_release);
-  if (lv_indev_ && (irq_fired_ || is_touching_)) {
-    ScopedPmLock cpu_boost(cpu_lock_);
-    halpp::Display::Guard lock;
-    lv_indev_read(lv_indev_);
+  if (!lv_indev_ || (!irq_fired_ && !is_touching_)) return;
+
+  ScopedPmLock cpu_boost(cpu_lock_);
+  halpp::Display::Guard lock;
+  if (!is_enabled_) {
+    // First touch while asleep: wake the screen and ignore this press until the finger is
+    // released so waking up never triggers a phantom click.
+    ignore_until_release_ = true;
     if (on_screen_touched) on_screen_touched();
+    if (!is_enabled_) {
+      // Touch stayed disabled; discard the IRQ without touching I2C.
+      irq_fired_ = false;
+      return;
+    }
+    // Touch is now re-enabled: read once to consume the IRQ and check whether the finger
+    // is still down (keeping ignore_until_release_ armed) or already lifted.
+    lv_indev_read(lv_indev_);
+    return;
   }
+
+  lv_indev_read(lv_indev_);
+  if (on_screen_touched) on_screen_touched();
 }
 
 void Touch::lvgl_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
@@ -161,10 +196,8 @@ void Touch::lvgl_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
   // Keep the I2C gate open for the next LVGL tick if touching
   touch->is_touching_ = is_currently_touching;
 
-  // 3. Screen Sleep & Ghost Click Protection
-  if (is_currently_touching && (touch->ignore_until_release_ || !touch->is_enabled_)) {
-    touch->ignore_until_release_ = true;
-    touch->is_enabled_ = true;  // Prevents the gate from staying closed (assume screen woke up).
+  // 3. Ghost Click Protection after waking from sleep
+  if (is_currently_touching && touch->ignore_until_release_) {
     data->state = LV_INDEV_STATE_RELEASED;
     return;
   }
