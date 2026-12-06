@@ -3,14 +3,14 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace halpp::audio {
-
 enum agc_mode_t {
   AGC_MODE_0 = 0,
   AGC_MODE_1 = 1,
   AGC_MODE_2 = 2,
   AGC_MODE_3 = 3,
 };
+
+namespace halpp::audio {
 
 class VoiceAgc {
  public:

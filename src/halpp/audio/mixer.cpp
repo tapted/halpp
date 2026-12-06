@@ -1,5 +1,6 @@
 #include "halpp/audio/mixer.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <esp_audio_render.h>
 #include <esp_gmf_bit_cvt.h>
@@ -141,6 +142,17 @@ EspResult<> Mixer::begin() {
 
   for (int i = 0; i < max_streams_; ++i) {
     esp_audio_render_stream_get(renderer_, i, &streams_[i].handle);
+    if (streams_[i].handle) {
+      // Configure unity GMF mixer weight once before any stream opens (esp_audio_render
+      // prohibits changing mixer_gain once running). Dynamic per-stream volume/ramping is
+      // applied smoothly in software during write_chunk().
+      esp_audio_render_mixer_gain_t mixer_gain = {
+          .initial_gain = 1.0f,
+          .target_gain = 1.0f,
+          .transition_time = 10,
+      };
+      esp_audio_render_stream_set_mixer_gain(streams_[i].handle, &mixer_gain);
+    }
   }
 
   is_running_ = true;
@@ -182,17 +194,10 @@ int Mixer::acquire_stream(bool apply_master_volume, uint32_t sample_rate, uint8_
   for (int i = 0; i < max_streams_; ++i) {
     if (!streams_[i].in_use && streams_[i].handle) {
       streams_[i].in_use = true;
-
-      // Calculate gain based on whether this stream tracks the master volume
-      float target_gain = streams_[i].channel_gain * (apply_master_volume ? master_volume_ : 1.0f);
-      streams_[i].configured_gain = target_gain;
-
-      esp_audio_render_mixer_gain_t mixer_gain = {
-          .initial_gain = target_gain,
-          .target_gain = target_gain,
-          .transition_time = 10,
-      };
-      esp_audio_render_stream_set_mixer_gain(streams_[i].handle, &mixer_gain);
+      streams_[i].apply_master_volume = apply_master_volume;
+      streams_[i].target_gain.store(1.0f, std::memory_order_release);
+      streams_[i].ramp_samples.store(0, std::memory_order_release);
+      streams_[i].current_gain = 1.0f;
 
       // Resolve the actual stream parameters (fallback to speaker hardware config if 0)
       uint32_t actual_sample_rate = (sample_rate > 0) ? sample_rate : speaker_.config().sample_rate;
@@ -200,6 +205,8 @@ int Mixer::acquire_stream(bool apply_master_volume, uint32_t sample_rate, uint8_
           (bits_per_sample > 0) ? bits_per_sample
                                 : static_cast<uint8_t>(speaker_.config().bits_per_sample);
       uint8_t actual_channels = (channels > 0) ? channels : (speaker_.config().is_stereo ? 2 : 1);
+      streams_[i].sample_rate = actual_sample_rate;
+      streams_[i].channels = actual_channels;
 
       esp_audio_render_sample_info_t in_info = {
           .sample_rate = actual_sample_rate,
@@ -227,13 +234,37 @@ void Mixer::release_stream(int stream_index) {
     esp_audio_render_stream_flush(streams_[stream_index].handle);
     esp_audio_render_stream_close(streams_[stream_index].handle);
     streams_[stream_index].in_use = false;
+    streams_[stream_index].target_gain.store(1.0f, std::memory_order_release);
+    streams_[stream_index].ramp_samples.store(0, std::memory_order_release);
+    streams_[stream_index].current_gain = 1.0f;
   }
+}
+
+void Mixer::set_stream_gain(int stream_index, float gain, uint32_t transition_ms) {
+  if (!is_running_ || !streams_ || stream_index < 0 || stream_index >= max_streams_) return;
+  auto& s = streams_[stream_index];
+  if (!s.handle || !s.in_use) return;
+
+  const uint32_t ramp =
+      (static_cast<uint64_t>(s.sample_rate) * s.channels * transition_ms) / 1000ULL;
+  s.ramp_samples.store(ramp, std::memory_order_release);
+  s.target_gain.store(std::clamp(gain, 0.0f, 1.0f), std::memory_order_release);
+}
+
+uint32_t Mixer::stream_latency_ms(int stream_index) const {
+  if (!is_running_ || !streams_ || stream_index < 0 || stream_index >= max_streams_) return 0;
+  const auto& s = streams_[stream_index];
+  if (!s.handle || !s.in_use) return 0;
+  uint32_t latency_ms = 0;
+  if (esp_audio_render_stream_get_latency(s.handle, &latency_ms) != ESP_AUDIO_RENDER_ERR_OK) {
+    return 0;
+  }
+  return latency_ms;
 }
 
 size_t Mixer::write_chunk(int stream_index, const int16_t* samples, size_t count) {
   if (!is_running_ || !streams_ || count == 0) return 0;
 
-  size_t bytes_to_write = count * sizeof(int16_t);
   bool autorelease_stream = false;
   if (stream_index < 0) {
     stream_index = acquire_stream(true, TONE_SAMPLE_RATE);
@@ -243,8 +274,54 @@ size_t Mixer::write_chunk(int stream_index, const int16_t* samples, size_t count
     return 0;
   }
 
-  esp_audio_render_err_t err = esp_audio_render_stream_write(streams_[stream_index].handle,
-                                                             (uint8_t*)samples, bytes_to_write);
+  auto& s = streams_[stream_index];
+  const float desired_gain =
+      std::clamp(s.target_gain.load(std::memory_order_acquire) *
+                     (s.apply_master_volume ? master_volume_ : 1.0f),
+                 0.0f, 1.0f);
+
+  esp_audio_render_err_t err = ESP_AUDIO_RENDER_ERR_OK;
+  if (desired_gain == 1.0f && s.current_gain == 1.0f) {
+    err = esp_audio_render_stream_write(s.handle, const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(samples)),
+                                        count * sizeof(int16_t));
+  } else {
+    constexpr size_t kScaleChunkSamples = 320;  // 20 ms at 16 kHz mono (640 bytes on stack)
+    int16_t scaled[kScaleChunkSamples];
+    const uint32_t ramp = s.ramp_samples.load(std::memory_order_acquire);
+    const float max_step = (ramp > 0) ? (1.0f / static_cast<float>(ramp)) : 1.0f;
+
+    size_t offset = 0;
+    while (offset < count) {
+      const size_t n = std::min(kScaleChunkSamples, count - offset);
+      float g = s.current_gain;
+      if (g == desired_gain) {
+        if (g == 0.0f) {
+          std::fill_n(scaled, n, int16_t{0});
+        } else {
+          for (size_t i = 0; i < n; ++i) {
+            const int32_t v = static_cast<int32_t>(static_cast<float>(samples[offset + i]) * g);
+            scaled[i] = static_cast<int16_t>(std::clamp<int32_t>(v, -32768, 32767));
+          }
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          if (g < desired_gain) {
+            g = std::min(desired_gain, g + max_step);
+          } else if (g > desired_gain) {
+            g = std::max(desired_gain, g - max_step);
+          }
+          const int32_t v = static_cast<int32_t>(static_cast<float>(samples[offset + i]) * g);
+          scaled[i] = static_cast<int16_t>(std::clamp<int32_t>(v, -32768, 32767));
+        }
+        s.current_gain = g;
+      }
+
+      err = esp_audio_render_stream_write(s.handle, reinterpret_cast<uint8_t*>(scaled),
+                                          n * sizeof(int16_t));
+      if (err != ESP_AUDIO_RENDER_ERR_OK) break;
+      offset += n;
+    }
+  }
 
   if (autorelease_stream) {
     release_stream(stream_index);

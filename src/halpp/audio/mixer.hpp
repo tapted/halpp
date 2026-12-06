@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -42,6 +43,12 @@ class Mixer {
                      uint8_t channels = 1, uint8_t bits_per_sample = 0);
   void release_stream(int stream_index);
 
+  // Updates an active stream's channel gain (0.0f..1.0f) smoothly.
+  void set_stream_gain(int stream_index, float gain, uint32_t transition_ms = 20);
+
+  // Returns buffered audio latency (ms) in the stream's mixer input ringbuffer.
+  uint32_t stream_latency_ms(int stream_index) const;
+
   // Replaces the FreeRTOS stream buffer - Opus decoder will call this
   size_t write_chunk(int stream_index, const int16_t* samples, size_t count);
 
@@ -56,8 +63,12 @@ class Mixer {
  private:
   struct Stream {
     esp_audio_render_stream_handle_t handle = nullptr;
-    float channel_gain = 1.0f;
-    float configured_gain = 1.0f;
+    std::atomic<float> target_gain{1.0f};
+    std::atomic<uint32_t> ramp_samples{0};
+    float current_gain = 1.0f;
+    uint32_t sample_rate = 16000;
+    uint8_t channels = 1;
+    bool apply_master_volume = true;
     bool in_use = false;
   };
 
