@@ -183,8 +183,30 @@ void Touch::lvgl_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
 
   // 1. THE STICKY GATE
   if (touch->irq_fired_ || touch->is_touching_) {
-    esp_lcd_touch_read_data(touch->touch_handle_);
+    esp_err_t read_err = esp_lcd_touch_read_data(touch->touch_handle_);
     touch->irq_fired_ = false;
+    if (read_err != ESP_OK) {
+      ++touch->consecutive_i2c_errors_;
+      ESP_LOGW(TAG, "Touch I2C read failed: %s (consecutive=%u)", esp_err_to_name(read_err),
+               static_cast<unsigned>(touch->consecutive_i2c_errors_));
+      // Release any stuck press state and reset the I2C bus if errors persist.
+      touch->is_touching_ = false;
+      data->state = LV_INDEV_STATE_RELEASED;
+      if (touch->consecutive_i2c_errors_ >= 3) {
+        ESP_LOGW(TAG, "Resetting I2C master bus after consecutive touch read errors");
+        esp_err_t reset_err = I2CMaster::instance().reset();
+        if (reset_err != ESP_OK) {
+          ESP_LOGE(TAG, "I2C bus reset failed: %s", esp_err_to_name(reset_err));
+        }
+        touch->consecutive_i2c_errors_ = 0;
+      }
+      return;
+    }
+    if (touch->consecutive_i2c_errors_ > 0) {
+      ESP_LOGI(TAG, "Touch I2C recovered after %u error(s)",
+               static_cast<unsigned>(touch->consecutive_i2c_errors_));
+      touch->consecutive_i2c_errors_ = 0;
+    }
   }
 
   // 2. Read the driver's cache
