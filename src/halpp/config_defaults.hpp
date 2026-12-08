@@ -104,6 +104,10 @@ struct SharedDefaults {
     static constexpr auto NEW_PANEL_FUNC = not_supported_new_panel_func;
     static constexpr auto BOOT_LOGO_FUNC = draw_default_boot_logo;
     static constexpr const void* VENDOR_CONFIG = nullptr;  // Vendor-specific configuration, if needed
+    // Optional vendor hooks for MIPI DCS Idle Mode (IDMON/IDMOFF) and panel sleep (DISPOFF+SLPIN /
+    // SLPOUT+DISPON) when the underlying esp_lcd driver does not implement them.
+    static constexpr std::nullptr_t SET_IDLE_MODE_FUNC = nullptr;
+    static constexpr std::nullptr_t SET_SLEEP_FUNC = nullptr;
 
     // Skip hardware reset during initialization (e.g., if reset is done via EXIO, not GPIO).
     static constexpr bool SKIP_RESET = false;

@@ -288,7 +288,8 @@ EspResult<> Display::init_lvgl(void (*on_screen_timer_tick_cb)()) {
         // will trigger on_color_trans_done() when the hardware actually finishes!
       });
 
-  ESP_LOGI(TAG, "LVGL 9 Display initialized (Buffer: %zu bytes)", buffer_bytes);
+  ESP_LOGI(TAG, "LVGL 9 Display initialized (Buffer: %u bytes)",
+           static_cast<unsigned>(buffer_bytes));
 
   lvgl_cpu_lock.enable(true, "lvgl_cpu");
   lvgl_task.start(lvgl_task_config, nullptr, lvgl_step_function);
@@ -323,6 +324,24 @@ EspResult<> Display::reset() {
 EspResult<> Display::set_display_state(bool on) {
   if (!panel_handle_) return ESP_ERR_INVALID_STATE;
   return esp_lcd_panel_disp_on_off(panel_handle_, on);
+}
+
+EspResult<> Display::set_idle_mode(bool idle) {
+  if (!config_.io_handle) return ESP_ERR_INVALID_STATE;
+  if constexpr (!std::is_same_v<std::decay_t<decltype(config::Display::SET_IDLE_MODE_FUNC)>,
+                                std::nullptr_t>) {
+    return config::Display::SET_IDLE_MODE_FUNC(config_.io_handle, idle);
+  }
+  return ESP_ERR_NOT_SUPPORTED;
+}
+
+EspResult<> Display::set_sleep(bool sleep) {
+  if (!panel_handle_) return ESP_ERR_INVALID_STATE;
+  if constexpr (!std::is_same_v<std::decay_t<decltype(config::Display::SET_SLEEP_FUNC)>,
+                                std::nullptr_t>) {
+    return config::Display::SET_SLEEP_FUNC(config_.io_handle, sleep);
+  }
+  return esp_lcd_panel_disp_sleep(panel_handle_, sleep);
 }
 
 EspResult<> Display::invert(bool inverted) {

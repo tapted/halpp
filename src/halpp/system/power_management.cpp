@@ -1,21 +1,21 @@
 #include "halpp/system/power_management.hpp"
 
 #include <atomic>
+#if __has_include(<esp_wifi.h>)
 #include <esp_wifi.h>
+#endif
 
 #include "espbase/esp_timer.hpp"
 #include "halpp/display/display.hpp"
+
+// Optional legacy embedder hook for deep sleep (used if PowerManagementConfig::on_hibernate is null).
+[[gnu::weak]] void deep_sleep_for_seconds(uint32_t seconds);
 
 namespace halpp {
 
 static constexpr const char TAG[] = "PowerManager";
 
-constexpr uint32_t FADE_IN_TIME_MS = 200;      // 200ms fade in when waking up
-constexpr uint32_t FADE_OUT_TIME_MS = 500;     // 500ms fade out when going to sleep
-constexpr uint32_t DISPLAY_OFF_TIME_MS = 200;  // 200ms after backlight hits 0 before cutting power
-constexpr uint32_t INACTIVITY_THRESHOLD_MS = 20000;   // 20s of inacivity turns off backlight
-constexpr uint32_t RADIO_SLEEP_THRESHOLD_MS = 60000;  // 60s of inactivity triggers radio sleep
-constexpr uint32_t HIBERNATE_THRESHOLD_MS = 300000;   // 5 minutes of inactivity triggers deep sleep
+static PowerManagementConfig pm_config{};
 
 static std::atomic<uint32_t> lock_screen_fade{0};
 static std::atomic<uint32_t> lock_screen_off{0};
@@ -31,7 +31,9 @@ static uint32_t current_timeout_ms{20000};
 static uint8_t saved_backlight{100};
 
 static bool panel_off{false};
+#if __has_include(<esp_wifi.h>)
 static bool radio_sleeping{false};
+#endif
 
 bool screen_sleeping{false};
 void (*set_touch_enabled_callback)(bool enabled) = nullptr;
@@ -75,19 +77,28 @@ static bool is_locked(PowerLock flag) {
 
 static void on_sleep_timeout() {
   if (is_locked(PowerLock::PreventScreenFade)) {
-    sleep_timer.start_once(current_timeout_ms);
+    if (current_timeout_ms > 0) sleep_timer.start_once(current_timeout_ms);
     return;
   }
 
   if (!screen_sleeping) {
-    if (set_touch_enabled_callback) set_touch_enabled_callback(false);
+    if (pm_config.disable_touch_on_sleep && set_touch_enabled_callback) {
+      set_touch_enabled_callback(false);
+    }
 
     screen_sleeping = true;
     saved_backlight = Display::instance().get_backlight();
-    Display::instance().set_backlight(BacklightState::On, 0, FADE_OUT_TIME_MS);
+    Display::instance().set_backlight(BacklightState::On, pm_config.dim_backlight_level,
+                                      static_cast<int>(pm_config.fade_out_ms));
 
-    // Trigger the hardware kill switch timer
-    deep_sleep_timer.start_once(200);  // 200ms display off delay[cite: 5]
+    if (pm_config.on_sleep_state_changed) {
+      pm_config.on_sleep_state_changed(true);
+    }
+
+    if (pm_config.display_off_delay_ms > 0) {
+      // Trigger the hardware kill switch timer
+      deep_sleep_timer.start_once(pm_config.display_off_delay_ms);
+    }
   }
 }
 
@@ -99,45 +110,63 @@ static void on_deep_sleep_timeout() {
 }
 
 static void on_radio_timeout() {
+  if (pm_config.radio_sleep_timeout_ms == 0) return;
+
   if (is_locked(PowerLock::PreventWifiOff)) {
-    radio_timer.start_once(RADIO_SLEEP_THRESHOLD_MS);
+    radio_timer.start_once(pm_config.radio_sleep_timeout_ms);
     return;
   }
 
+#if __has_include(<esp_wifi.h>)
   if (!radio_sleeping) {
     radio_sleeping = true;
     esp_wifi_stop();
   }
+#endif
 }
 
 static void on_hibernate_timeout() {
+  if (pm_config.hibernate_timeout_ms == 0) return;
+
   if (is_locked(PowerLock::PreventHibernate)) {
-    hibernate_timer.start_once(HIBERNATE_THRESHOLD_MS);
+    hibernate_timer.start_once(pm_config.hibernate_timeout_ms);
     return;
   }
 
-  deep_sleep_for_seconds(0);
+  if (pm_config.on_hibernate) {
+    pm_config.on_hibernate(0);
+  } else if (deep_sleep_for_seconds) {
+    deep_sleep_for_seconds(0);
+  }
 }
 
-void init_power_management() {
-  // Bind the class methods directly to the timers without allocations
+void init_power_management(const PowerManagementConfig& config) {
+  pm_config = config;
+
+  // Bind the callbacks directly to the timers without allocations
   sleep_timer.create<&on_sleep_timeout>("sleep_tmr");
   deep_sleep_timer.create<&on_deep_sleep_timeout>("hw_off_tmr");
   radio_timer.create<&on_radio_timeout>("radio_tmr");
   hibernate_timer.create<&on_hibernate_timeout>("hib_tmr");
 
   power_save_reset_timeout();
-  radio_timer.start_once(RADIO_SLEEP_THRESHOLD_MS);
-  hibernate_timer.start_once(HIBERNATE_THRESHOLD_MS);
+  if (pm_config.radio_sleep_timeout_ms > 0) {
+    radio_timer.start_once(pm_config.radio_sleep_timeout_ms);
+  }
+  if (pm_config.hibernate_timeout_ms > 0) {
+    hibernate_timer.start_once(pm_config.hibernate_timeout_ms);
+  }
 }
 
 bool wake_up_screen(int8_t level) {
+#if __has_include(<esp_wifi.h>)
   // 1. Wake the radio immediately if it was asleep
   if (radio_sleeping) {
     radio_sleeping = false;
     esp_wifi_start();
     ESP_LOGI(TAG, "Wi-Fi radio powered back up.");
   }
+#endif
 
   bool screen_was_sleeping = screen_sleeping;
   if (screen_sleeping) {
@@ -147,42 +176,53 @@ bool wake_up_screen(int8_t level) {
     deep_sleep_timer.stop();
 
     if (panel_off) {
-      // Display::instance()->panel_on_off(true);
       panel_off = false;
-
-      // Note: Hardware usually needs a tiny delay to stabilize colors here.
-      // The 200ms backlight fade below usually masks this perfectly!
     }
-    // Phase 2: Fade the backlight back to its previous brightness
-    uint8_t target_backlight = (level >= 0) ? level : saved_backlight;
-    Display::instance().set_backlight(BacklightState::On, target_backlight, FADE_IN_TIME_MS);
 
-    if (set_touch_enabled_callback) set_touch_enabled_callback(true);
+    // Fade the backlight back to its previous brightness
+    uint8_t target_backlight = (level >= 0) ? static_cast<uint8_t>(level) : saved_backlight;
+    Display::instance().set_backlight(BacklightState::On, target_backlight,
+                                      static_cast<int>(pm_config.fade_in_ms));
+
+    if (pm_config.on_sleep_state_changed) {
+      pm_config.on_sleep_state_changed(false);
+    }
+
+    if (pm_config.disable_touch_on_sleep && set_touch_enabled_callback) {
+      set_touch_enabled_callback(true);
+    }
   }
 
   // 3. Reset the sleep, radio, and hibernate timers
-  sleep_timer.start_once(current_timeout_ms);
-  radio_timer.start_once(RADIO_SLEEP_THRESHOLD_MS);
-  hibernate_timer.start_once(HIBERNATE_THRESHOLD_MS);
+  if (current_timeout_ms > 0) {
+    sleep_timer.start_once(current_timeout_ms);
+  }
+  if (pm_config.radio_sleep_timeout_ms > 0) {
+    radio_timer.start_once(pm_config.radio_sleep_timeout_ms);
+  }
+  if (pm_config.hibernate_timeout_ms > 0) {
+    hibernate_timer.start_once(pm_config.hibernate_timeout_ms);
+  }
 
   return screen_was_sleeping;
 }
 
 void power_save_set_timeout(uint32_t timeout_ms) {
   current_timeout_ms = timeout_ms;
-  // Only restart the countdown if the screen is actually awake[cite: 5]
-  if (!screen_sleeping) {
+  if (current_timeout_ms == 0) {
+    sleep_timer.stop();
+  } else if (!screen_sleeping) {
     sleep_timer.start_once(current_timeout_ms);
   }
 }
 
 void power_save_reset_timeout() {
-  power_save_set_timeout(INACTIVITY_THRESHOLD_MS);
+  power_save_set_timeout(pm_config.inactivity_timeout_ms);
 }
 
 void fade_screen_now() {
   if (!screen_sleeping) {
-    on_sleep_timeout();  // This will fade the backlight to 0 and start the hardware shutdown timer
+    on_sleep_timeout();
   }
 }
 
@@ -192,12 +232,9 @@ ScopedPowerDisable::ScopedPowerDisable(PowerLock flags) : flags_(flags) {
 
 ScopedPowerDisable::~ScopedPowerDisable() {
   pop_locks(flags_);
-  // If we just unlocked the screen, simulate a touch to prevent instant sleep.
-
   // Act as though the screen was just touched, resetting all the timers. Otherwise, the system
   // might go back to sleep immediately, interrupting whatever event just happened to cause the
-  // last lock to be released. This will turn wifi back on as well, which is maybe not ideal,
-  // but it's better than being unpredicable/glitchy.
+  // last lock to be released.
   if (has_flag(flags_, PowerLock::PreventScreenFade) ||
       has_flag(flags_, PowerLock::PreventScreenOff)) {
     wake_up_screen();

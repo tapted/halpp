@@ -22,6 +22,7 @@ struct ToneParams {
   int stream_id = -1;
   float frequency = 0.0f;
   uint32_t duration_ms = 0;
+  float volume = 1.0f;
 };
 
 class Mixer {
@@ -52,7 +53,7 @@ class Mixer {
   // Replaces the FreeRTOS stream buffer - Opus decoder will call this
   size_t write_chunk(int stream_index, const int16_t* samples, size_t count);
 
-  void play_tone(float frequency, uint32_t duration_ms = UINT32_MAX);
+  void play_tone(float frequency, uint32_t duration_ms = UINT32_MAX, float volume = 1.0f);
   void stop_tone();
   void stop_and_flush_all();
 

@@ -2,6 +2,9 @@
 #include "halpp/display/vendors/st77916.hpp"
 
 #include <cstdint>
+#include <esp_lcd_panel_commands.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 namespace halpp::display::vendors {
 
@@ -208,6 +211,38 @@ const st77916_vendor_config_t st77916_waveshare_185c_config = {
         .use_qspi_interface = 1,  // QSPI mode
     },
 };
+
+namespace {
+
+constexpr uint64_t kQspiOpcodeWriteCmd = 0x02ULL;
+constexpr uint8_t kCmdIdmOff = 0x38;
+constexpr uint8_t kCmdIdmOn = 0x39;
+
+esp_err_t qspi_tx_cmd(esp_lcd_panel_io_handle_t io, uint8_t cmd) {
+  if (!io) return ESP_ERR_INVALID_ARG;
+  const int encoded =
+      static_cast<int>((kQspiOpcodeWriteCmd << 24) | (static_cast<uint64_t>(cmd) << 8));
+  return esp_lcd_panel_io_tx_param(io, encoded, nullptr, 0);
+}
+
+}  // namespace
+
+esp_err_t st77916_qspi_set_idle_mode(esp_lcd_panel_io_handle_t io, bool idle) {
+  return qspi_tx_cmd(io, idle ? kCmdIdmOn : kCmdIdmOff);
+}
+
+esp_err_t st77916_qspi_set_sleep(esp_lcd_panel_io_handle_t io, bool sleep) {
+  if (!io) return ESP_ERR_INVALID_ARG;
+  if (sleep) {
+    if (esp_err_t err = qspi_tx_cmd(io, LCD_CMD_DISPOFF); err != ESP_OK) return err;
+    if (esp_err_t err = qspi_tx_cmd(io, LCD_CMD_SLPIN); err != ESP_OK) return err;
+    vTaskDelay(pdMS_TO_TICKS(120));
+    return ESP_OK;
+  }
+  if (esp_err_t err = qspi_tx_cmd(io, LCD_CMD_SLPOUT); err != ESP_OK) return err;
+  vTaskDelay(pdMS_TO_TICKS(120));
+  return qspi_tx_cmd(io, LCD_CMD_DISPON);
+}
 
 }  // namespace halpp::display::vendors
 #endif

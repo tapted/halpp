@@ -2,15 +2,25 @@
 
 #include <cstdint>
 
-// Must be provided by embedder.
-void deep_sleep_for_seconds(uint32_t seconds);
-
 namespace halpp {
+
+struct PowerManagementConfig {
+  uint32_t inactivity_timeout_ms = 20000;   // 0 = disabled
+  uint32_t fade_in_ms = 200;                // Fade-in duration when waking up
+  uint32_t fade_out_ms = 500;               // Fade-out duration when dimming/sleeping
+  uint32_t display_off_delay_ms = 200;      // 0 = stay dimmed (do not cut backlight power)
+  uint8_t dim_backlight_level = 0;          // Target backlight level when sleeping/dimmed
+  bool disable_touch_on_sleep = true;       // False keeps touch active to wake on tap
+  uint32_t radio_sleep_timeout_ms = 60000;  // 0 = disabled
+  uint32_t hibernate_timeout_ms = 300000;   // 0 = disabled
+  void (*on_sleep_state_changed)(bool sleeping) = nullptr;
+  void (*on_hibernate)(uint32_t seconds) = nullptr;
+};
 
 extern bool screen_sleeping;
 extern void (*set_touch_enabled_callback)(bool enabled);
 
-void init_power_management();
+void init_power_management(const PowerManagementConfig& config = {});
 
 bool wake_up_screen(int8_t level = -1);  // Returns true if we woke the screen up from sleep mode
 void power_save_set_timeout(uint32_t timeout_ms);
@@ -39,7 +49,6 @@ constexpr bool has_flag(PowerLock mask, PowerLock flag) {
 class ScopedPowerDisable {
  public:
   explicit ScopedPowerDisable(PowerLock flags = PowerLock::PreventAll);
-
   ~ScopedPowerDisable();
 
   ScopedPowerDisable(const ScopedPowerDisable&) = delete;
@@ -47,6 +56,42 @@ class ScopedPowerDisable {
 
  private:
   PowerLock flags_;
+};
+
+class PowerSaveTokenHolder {
+ public:
+  virtual ~PowerSaveTokenHolder() = default;
+  virtual void keep_screen_awake(bool awake) = 0;
+};
+
+class ScopedPowerMode {
+ public:
+  enum WasSleeping : uint8_t { WAS_ALREADY_AWAKE, WAS_ASLEEP };
+
+  // Instantiating this class overrides the global sleep timer.
+  // Example: ScopedPowerMode(3000, true) sets a 3-second timeout and immediately sleeps.
+  ScopedPowerMode(uint32_t custom_timeout_ms, bool start_asleep = false) {
+    power_save_set_timeout(custom_timeout_ms);
+    if (start_asleep) {
+      fade_screen_now();
+    }
+  }
+
+  // Destruction automatically repairs the system state.
+  ~ScopedPowerMode() {
+    power_save_reset_timeout();
+    wake_up_screen();  // Ensure we don't leave the user in the dark
+  }
+
+  ScopedPowerMode(const ScopedPowerMode&) = delete;
+  ScopedPowerMode& operator=(const ScopedPowerMode&) = delete;
+
+  void sleep() { fade_screen_now(); }
+
+  // Returns whether the screen was already sleeping (WAS_ASLEEP) and is now awake.
+  WasSleeping wake_temporarily(int8_t level = 40) {
+    return wake_up_screen(level) ? WAS_ASLEEP : WAS_ALREADY_AWAKE;
+  }
 };
 
 }  // namespace halpp

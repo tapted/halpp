@@ -72,7 +72,7 @@ static void tone_generator_task_16bit(EspTask<ToneParams>& task) {
       samples_this_chunk = std::min<uint32_t>(chunk_samples, total_samples - samples_generated);
     }
     // Grab the live volume knob setting at the start of this 20ms chunk
-    float current_vol = mixer->get_master_volume();
+    float current_vol = std::clamp(mixer->get_master_volume() * params->volume, 0.0f, 1.0f);
 
     for (uint32_t i = 0; i < samples_this_chunk; ++i) {
       // Use single-precision sinf for hardware FPU acceleration
@@ -335,7 +335,7 @@ size_t Mixer::write_chunk(int stream_index, const int16_t* samples, size_t count
   return count;
 }
 
-void Mixer::play_tone(float frequency, uint32_t duration_ms) {
+void Mixer::play_tone(float frequency, uint32_t duration_ms, float volume) {
   if (!is_running_) return;
   if (speaker_.config().bits_per_sample != 16) {
     ESP_LOGW(TAG, "Tone generation only supports 16-bit samples. Current config: %d",
@@ -348,6 +348,7 @@ void Mixer::play_tone(float frequency, uint32_t duration_ms) {
   tone_params_.mixer = this;
   tone_params_.frequency = frequency;
   tone_params_.duration_ms = duration_ms;
+  tone_params_.volume = std::clamp(volume, 0.0f, 1.0f);
   tone_params_.stream_id = acquire_stream(false, TONE_SAMPLE_RATE);
 
   if (tone_params_.stream_id < 0) {

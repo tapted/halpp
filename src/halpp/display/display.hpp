@@ -61,6 +61,8 @@ class Display : public DisplayBase {
   // --- Universal Drawing Primitives ---
   EspResult<> reset();
   EspResult<> set_display_state(bool on);
+  EspResult<> set_idle_mode(bool idle);
+  EspResult<> set_sleep(bool sleep);
   EspResult<> invert(bool inverted);
   EspResult<> mirror(bool mirror_x, bool mirror_y);
   EspResult<> swap_xy(bool swap);

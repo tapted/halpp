@@ -10,6 +10,9 @@
 #include "halpp/config.hpp"
 #include "halpp/display/display.hpp"
 #include "halpp/i2c/i2c_master.hpp"
+#if __has_include(<esp_io_expander.h>)
+#include "halpp/exio/exio.hpp"
+#endif
 
 using halpp::config;
 
@@ -22,6 +25,26 @@ constexpr bool SWAP_XY = false;
 constexpr bool MIRROR_X = false;
 constexpr bool MIRROR_Y = false;
 }  // namespace Config
+
+namespace {
+
+bool reset_touch_via_exio() {
+#if __has_include(<esp_io_expander.h>)
+  if constexpr (config::Touch::PIN_MASK_RESET != 0) {
+    if (!halpp::Exio::init_default()) return false;
+    auto& exio = halpp::Exio::default_instance();
+    exio.write_pins(config::Touch::PIN_MASK_RESET, 0x00).log_error(TAG, "TP_RST low");
+    vTaskDelay(pdMS_TO_TICKS(10));
+    exio.write_pins(config::Touch::PIN_MASK_RESET, config::Touch::PIN_MASK_RESET)
+        .log_error(TAG, "TP_RST high");
+    vTaskDelay(pdMS_TO_TICKS(50));
+    return true;
+  }
+#endif
+  return false;
+}
+
+}  // namespace
 
 namespace halpp::display {
 
@@ -82,7 +105,13 @@ EspResult<void> Touch::begin(TouchInitFn driver_init_fn, void (*on_screen_touche
       .driver_data = nullptr,
   };
 
-  if (esp_err_t err = driver_init_fn(io_handle_, &tp_config, &touch_handle_)) {
+  esp_err_t err = driver_init_fn(io_handle_, &tp_config, &touch_handle_);
+  // CST816S enters auto-sleep ~1-2s after reset and stops ACKing I2C until reset again.
+  if (err != ESP_OK && reset_touch_via_exio()) {
+    ESP_LOGW(TAG, "Touch init failed (%s); retried after EXIO touch reset", esp_err_to_name(err));
+    err = driver_init_fn(io_handle_, &tp_config, &touch_handle_);
+  }
+  if (err != ESP_OK) {
     reset();  // 3. Rollback the io_handle_ allocation
     return EspError(err).log(TAG, "Failed to execute touch driver init function");
   }
