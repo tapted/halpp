@@ -49,7 +49,7 @@ class DebouncedInput {
   DebouncedInput& operator=(DebouncedInput&&) = delete;
 
   // The hardware-context ISR (defined with IRAM_ATTR in .cpp)
-  void on_isr();
+  static void on_isr(void* arg);
 
   // The software-context timer callback
   static void timer_callback(TimerHandle_t xTimer);

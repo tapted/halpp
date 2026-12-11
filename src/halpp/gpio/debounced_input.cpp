@@ -34,7 +34,7 @@ EspResult<> DebouncedInput::begin(Config config) {
   }
 
   // 3. Attach the ISR handler and arm the interrupt trigger.
-  if (EspError err = isr_.attach<&DebouncedInput::on_isr>(config.intr_type, this)) {
+  if (EspError err = isr_.attach(config.intr_type, &DebouncedInput::on_isr, this)) {
     xTimerDelete(debounce_timer_, portMAX_DELAY);
     debounce_timer_ = nullptr;
     return err.log(TAG, "Failed to add ISR handler for GPIO");
@@ -53,11 +53,12 @@ DebouncedInput::~DebouncedInput() {
   }
 }
 
-void IRAM_ATTR DebouncedInput::on_isr() {
-  if (!debounce_timer_) return;
+void IRAM_ATTR DebouncedInput::on_isr(void* arg) {
+  auto* self = static_cast<DebouncedInput*>(arg);
+  if (!self->debounce_timer_) return;
 
   BaseType_t higher_priority_task_woken = pdFALSE;
-  xTimerResetFromISR(debounce_timer_, &higher_priority_task_woken);
+  xTimerResetFromISR(self->debounce_timer_, &higher_priority_task_woken);
 
   if (higher_priority_task_woken) {
     portYIELD_FROM_ISR();

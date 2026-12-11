@@ -129,8 +129,8 @@ EspResult<void> Touch::begin(TouchInitFn driver_init_fn, void (*on_screen_touche
 
   if constexpr (config::Touch::PIN_INTERRUPT != GPIO_NUM_NC) {
     irq_.emplace(config::Touch::PIN_INTERRUPT);
-    if (EspError err = irq_->attach<&Touch::on_irq>(
-            {.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY}, this)) {
+    if (EspError err = irq_->attach({.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY},
+                                    &Touch::on_irq, this)) {
       reset();
       return err.log(TAG, "Failed to attach touch interrupt");
     }
@@ -264,14 +264,15 @@ void Touch::lvgl_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
   }
 }
 
-IRAM_ATTR void Touch::on_irq() {
+IRAM_ATTR void Touch::on_irq(void* arg) {
+  auto* self = static_cast<Touch*>(arg);
   // 1. Set the internal flag to open the LVGL read gate
-  irq_fired_ = true;
+  self->irq_fired_ = true;
   if constexpr (config::lvgl::USE_MAIN_LOOP) {
-    if (task_pending_.exchange(true, std::memory_order_acq_rel)) return;  // Already scheduled
-    main_loop.push<&Touch::maybe_indev_read>(this);
+    if (self->task_pending_.exchange(true, std::memory_order_acq_rel)) return;  // Already scheduled
+    main_loop.push<&Touch::maybe_indev_read>(self);
   } else {
-    if (on_screen_touched) on_screen_touched();
+    if (self->on_screen_touched) self->on_screen_touched();
   }
 }
 }  // namespace halpp::display

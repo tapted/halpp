@@ -77,8 +77,8 @@ EspResult<> Pn532::begin() {
   if (!i2c_dev_) return ESP_ERR_INVALID_STATE;
 
   if (irq_) {
-    if (EspError err = irq_->attach<&Pn532::on_irq>(
-            {.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY}, this)) {
+    if (EspError err = irq_->attach({.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY},
+                                    &Pn532::on_irq, this)) {
       return err.log(TAG, "Failed to configure IRQ GPIO");
     }
   }
@@ -92,10 +92,11 @@ EspResult<> Pn532::begin() {
   return wake_up();
 }
 
-void IRAM_ATTR Pn532::on_irq() {
-  if (!task_pending_) {
-    task_pending_ = true;
-    main_loop.push<&Pn532::process_tag_response_from_interrupt>(this);
+void IRAM_ATTR Pn532::on_irq(void* arg) {
+  auto* self = static_cast<Pn532*>(arg);
+  if (!self->task_pending_) {
+    self->task_pending_ = true;
+    main_loop.push<&Pn532::process_tag_response_from_interrupt>(self);
   }
 }
 

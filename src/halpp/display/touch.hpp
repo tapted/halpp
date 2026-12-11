@@ -69,7 +69,7 @@ class Touch : public halpp::DefaultInstance<Touch> {
   uint8_t consecutive_i2c_errors_ = 0;
 
   static void lvgl_read_cb(lv_indev_t* indev, lv_indev_data_t* data);
-  void on_irq();
+  static void on_irq(void* arg);
 };
 
 }  // namespace halpp::display

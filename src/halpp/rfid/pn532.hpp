@@ -59,7 +59,7 @@ class Pn532 : public DefaultInstance<Pn532> {
   volatile bool scanning_ = false;      // Volatile as it is checked/modified near ISR boundaries
 
   // ISR and Main Loop Thunks (defined with IRAM_ATTR in .cpp)
-  void on_irq();
+  static void on_irq(void* arg);
   EspResult<> process_tag_response(bool poll_mode);
   EspResult<> set_infinite_retries();
 
