@@ -132,11 +132,50 @@ EspResult<> Display::init_default() {
     inst.config_ = *config;
   }
 
-  return inst.begin();
+  if (EspError err = inst.begin()) return err;
+  inst.init_te();
+  return ESP_OK;
+}
+
+void Display::init_te() {
+  if constexpr (config::Display::PIN_TEARING_EFFECT != GPIO_NUM_NC) {
+    if (te_irq_) return;
+    if (!te_sem_) {
+      te_sem_ = xSemaphoreCreateBinary();
+      if (!te_sem_) {
+        ESP_LOGE(TAG, "Failed to create TE semaphore");
+        return;
+      }
+    }
+    te_irq_.emplace(config::Display::PIN_TEARING_EFFECT);
+    if (EspError err = te_irq_->attach({.intr = GPIO_INTR_POSEDGE, .pull = GPIO_FLOATING},
+                                       &Display::on_te_irq, this)) {
+      te_irq_.reset();
+      err.log(TAG, "Failed to attach TE interrupt");
+    }
+  }
+}
+
+IRAM_ATTR void Display::on_te_irq(void* arg) {
+  Display* display = static_cast<Display*>(arg);
+  if (!display || !display->te_sem_) return;
+  BaseType_t need_yield = pdFALSE;
+  xSemaphoreGiveFromISR(display->te_sem_, &need_yield);
+  if (need_yield == pdTRUE) {
+    portYIELD_FROM_ISR();
+  }
+}
+
+void Display::wait_for_te(uint32_t timeout_ms) {
+  if (!te_sem_) return;
+  xSemaphoreTake(te_sem_, 0);  // Clear any stale pulse from before this frame.
+  xSemaphoreTake(te_sem_, pdMS_TO_TICKS(timeout_ms));
 }
 
 void Display::begin_direct() {
-  flush_sem_ = xSemaphoreCreateBinary();
+  if (!flush_sem_) {
+    flush_sem_ = xSemaphoreCreateBinary();
+  }
 }
 
 void DisplayBase::DisplayLock::lock() {
@@ -237,8 +276,17 @@ EspResult<> Display::init_lvgl(void (*on_screen_timer_tick_cb)()) {
   lv_display_set_flush_cb(
       lv_display_, [](lv_display_t* disp, const lv_area_t* area, uint8_t* px_map) {
         Display* display = static_cast<Display*>(lv_display_get_user_data(disp));
+        const bool is_last = lv_display_flush_is_last(disp);
         display->is_flushing_ = true;
-        display->next_flush_is_last_ = lv_display_flush_is_last(disp);
+        display->next_flush_is_last_ = is_last;
+
+        if (display->waiting_for_frame_start_) {
+          display->wait_for_te();
+          display->waiting_for_frame_start_ = false;
+        }
+        if (is_last) {
+          display->waiting_for_frame_start_ = true;
+        }
 
         const int w = area->x2 - area->x1 + 1;
         const int h = area->y2 - area->y1 + 1;
@@ -297,6 +345,17 @@ EspResult<> Display::init_lvgl(void (*on_screen_timer_tick_cb)()) {
 }
 
 EspResult<> Display::reset() {
+  te_irq_.reset();
+  if (te_sem_) {
+    vSemaphoreDelete(te_sem_);
+    te_sem_ = nullptr;
+  }
+  if (flush_sem_) {
+    vSemaphoreDelete(flush_sem_);
+    flush_sem_ = nullptr;
+  }
+  waiting_for_frame_start_ = true;
+
   esp_err_t final_err = ESP_OK;
 
   if (panel_handle_) {
@@ -366,17 +425,23 @@ EspResult<> Display::fill_rect(uint16_t x0, uint16_t y0, uint16_t w, uint16_t h,
   uint32_t bytes_per_line = (w * config_.bits_per_pixel + 7) / 8;
   if (bytes_per_line == 0) return ESP_ERR_INVALID_ARG;
 
-  // 2. Fixed, stack-safe buffer (1KB max).
-  // For a 128x64 1-bit OLED, this fits the ENTIRE SCREEN at once.
-  // For a 320x240 16-bit TFT, this safely chunks line-by-line.
-  constexpr size_t MAX_BUFFER_BYTES = 1024;
+  // 2. Allocate a temporary DMA-capable buffer (freed after all transfers complete).
+  constexpr size_t MAX_BUFFER_BYTES = 4096;
   if (bytes_per_line > MAX_BUFFER_BYTES)
-    return ESP_ERR_NO_MEM;  // Line is too wide for stack buffer
+    return ESP_ERR_NO_MEM;  // Line is too wide for chunk buffer
 
-  alignas(4) uint8_t chunk_buffer[MAX_BUFFER_BYTES];
+  auto* chunk_buffer = static_cast<uint8_t*>(
+      heap_caps_aligned_alloc(32, MAX_BUFFER_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+  if (!chunk_buffer) return ESP_ERR_NO_MEM;
+
+  if (!flush_sem_) {
+    flush_sem_ = xSemaphoreCreateBinary();
+  }
+
   uint16_t lines_per_chunk = MAX_BUFFER_BYTES / bytes_per_line;
 
   // 3. Format the chunk buffer based on the display's color depth
+  EspResult<> res = ESP_OK;
   if (config_.bits_per_pixel == 1) {
     uint8_t c = (color == 0) ? 0x00 : 0xFF;
     std::memset(chunk_buffer, c, MAX_BUFFER_BYTES);
@@ -386,19 +451,27 @@ EspResult<> Display::fill_rect(uint16_t x0, uint16_t y0, uint16_t w, uint16_t h,
       buf16[i] = static_cast<uint16_t>(color);
     }
   } else {
-    return ESP_ERR_NOT_SUPPORTED;  // Fallback for unsupported BPP
+    res = ESP_ERR_NOT_SUPPORTED;  // Fallback for unsupported BPP
   }
 
-  // 4. Draw the rectangles in safe batches
-  for (uint16_t y = y0; y < y0 + h; y += lines_per_chunk) {
-    uint16_t lines_to_draw = std::min(lines_per_chunk, static_cast<uint16_t>(y0 + h - y));
-    if (EspError err = esp_lcd_panel_draw_bitmap(panel_handle_, x0, y, x0 + w, y + lines_to_draw,
-                                                 chunk_buffer)) {
-      return err;
+  // 4. Draw the rectangles in safe batches, waiting for each DMA transfer before freeing.
+  if (res) {
+    if (flush_sem_) xSemaphoreTake(flush_sem_, 0);
+    for (uint16_t y = y0; y < y0 + h; y += lines_per_chunk) {
+      uint16_t lines_to_draw = std::min(lines_per_chunk, static_cast<uint16_t>(y0 + h - y));
+      if (EspError err = esp_lcd_panel_draw_bitmap(panel_handle_, x0, y, x0 + w, y + lines_to_draw,
+                                                   chunk_buffer)) {
+        res = err;
+        break;
+      }
+      if (flush_sem_) {
+        xSemaphoreTake(flush_sem_, pdMS_TO_TICKS(100));
+      }
     }
   }
 
-  return ESP_OK;
+  heap_caps_free(chunk_buffer);
+  return res;
 }
 
 EspResult<> Display::clear() {
