@@ -6,11 +6,15 @@
 #include "network/ssid.h"
 #endif
 
-#ifndef WIFI_SSID
-#define WIFI_SSID "ssid_not_configured"
+#ifdef WIFI_SSID
+static constexpr const char* kDefaultWifiSsid = WIFI_SSID;
+#else
+static constexpr const char* kDefaultWifiSsid = nullptr;
 #endif
-#ifndef WIFI_PASS
-#define WIFI_PASS "password"
+#ifdef WIFI_PASS
+static constexpr const char* kDefaultWifiPass = WIFI_PASS;
+#else
+static constexpr const char* kDefaultWifiPass = nullptr;
 #endif
 #ifndef TIMEZONE
 #define TIMEZONE "AEST-10AEDT,M10.1.0,M4.1.0/3"
@@ -38,8 +42,8 @@ EspResult<void> DefaultNetwork::start() {
 
   // Start async Wi-Fi init.
   wifi_.start({
-      .ssid = WIFI_SSID,
-      .password = WIFI_PASS,
+      .ssid = kDefaultWifiSsid,
+      .password = kDefaultWifiPass,
       .on_ready = &DefaultNetwork::on_qrcode_ready,
       .on_got_ip = &DefaultNetwork::on_network_ready,
       .on_disconnected = &DefaultNetwork::on_network_lost,
