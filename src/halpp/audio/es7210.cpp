@@ -233,10 +233,13 @@ EspResult<> Es7210::start(I2CDevice i2c_dev, const Es7210Config& config) {
     return err;
   }
 
-  // 5. Analog power, VMID, MIC bias & PGA gain
-  if (EspError err = write_reg(ES7210_ANALOG_REG40, 0xC3)) return err;
+  // 5. Analog power (0x43 = analog ON, VDDA 3.3V, 5k fast VMID), MIC bias & PGA gain
+  if (EspError err = write_reg(ES7210_ANALOG_REG40, 0x43)) return err;
   if (EspError err = set_mic_bias(config.mic_bias)) return err;
   if (EspError err = set_mic_gain(config.mic_gain)) return err;
+
+  // Keep ADC1-4 digitally muted during CSM startup so reset glitches stay silenced.
+  if (EspError err = set_mic_mute(true)) return err;
 
   // 6. Power on MIC1-4 frontends and configure clocks
   if (EspError err = write_reg(ES7210_MIC1_POWER_REG47, 0x08)) return err;
@@ -364,14 +367,16 @@ EspResult<> Es7210::set_channel_enabled(uint8_t channel, bool enable) {
 }
 
 EspResult<> Es7210::set_mic_mute(bool mute) {
-  uint8_t reg13 = 0;
-  if (EspError err = read_reg(ES7210_ADC_AUTOMUTE_REG13, reg13)) return err;
-  if (mute) {
-    reg13 |= 0x03;  // Mute ADC1/2 and ADC3/4
-  } else {
-    reg13 &= ~0x03;
-  }
-  return write_reg(ES7210_ADC_AUTOMUTE_REG13, reg13);
+  // ADC1/2 digital mute is REG 0x15 bits [1:0]; ADC3/4 digital mute is REG 0x14 bits [1:0].
+  uint8_t reg15 = 0;
+  if (EspError err = read_reg(ES7210_ADC12_MUTE_REG15, reg15)) return err;
+  reg15 = mute ? static_cast<uint8_t>(reg15 | 0x03) : static_cast<uint8_t>(reg15 & ~0x03);
+  if (EspError err = write_reg(ES7210_ADC12_MUTE_REG15, reg15)) return err;
+
+  uint8_t reg14 = 0;
+  if (EspError err = read_reg(ES7210_ADC34_MUTE_REG14, reg14)) return err;
+  reg14 = mute ? static_cast<uint8_t>(reg14 | 0x03) : static_cast<uint8_t>(reg14 & ~0x03);
+  return write_reg(ES7210_ADC34_MUTE_REG14, reg14);
 }
 
 EspResult<> Es7210::configure_alc(bool enable, bool enable_automute) {
@@ -446,11 +451,10 @@ EspResult<> Es7210::init_default(uint8_t i2c_address) {
     return err.log(TAG, "Failed to initialize ES7210 configuration");
   }
 
-  set_mic_mute(false);
   set_digital_volume(config_.default_volume_db);
 
   if (config_.aec_ref_channel >= 1 && config_.aec_ref_channel <= 4) {
-    // Keep the speaker AEC reference channel at 24 dB analog + 0 dB digital so it never clips
+    // Keep the speaker AEC reference channel at 37.5 dB analog + 0 dB digital for high ref SNR
     set_channel_gain(config_.aec_ref_channel, Es7210MicGain::Gain37_5dB);
     set_channel_volume(config_.aec_ref_channel, 0);
     // Power down unused MIC4 (Slot 3)
@@ -459,7 +463,9 @@ EspResult<> Es7210::init_default(uint8_t i2c_address) {
     }
   }
 
-  vTaskDelay(pdMS_TO_TICKS(10));
+  // Wait for CSM/clock startup glitch to pass while digitally muted, then unmute.
+  vTaskDelay(pdMS_TO_TICKS(25));
+  set_mic_mute(false);
   return ESP_OK;
 }
 

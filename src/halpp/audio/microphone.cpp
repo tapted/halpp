@@ -32,6 +32,15 @@ EspResult<> Microphone::start_rx() {
     return err.log(TAG, "init_default");
   }
 
+  // Drain any stale/garbage DMA frames captured while the ADC codec was resetting and configuring
+  // over I2C so consumers never see pre-init glitches.
+  uint8_t drain[512];
+  for (int i = 0; i < 32; ++i) {
+    size_t bytes_read = 0;
+    esp_err_t err = i2s_channel_read(rx_chan_, drain, sizeof(drain), &bytes_read, 0);
+    if (err != ESP_OK || bytes_read == 0) break;
+  }
+
   return ESP_OK;
 }
 
