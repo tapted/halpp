@@ -54,11 +54,11 @@ static constexpr const st77916_lcd_init_cmd_t st77916_waveshare_185c_init_cmds[]
     {0xF0, (const uint8_t[]){0x02}, 1, 0},
     {0xE0,
      (const uint8_t[]){0xF0, 0x0A, 0x10, 0x09, 0x09, 0x36, 0x35, 0x33, 0x4A, 0x29, 0x15, 0x15, 0x2E,
-                 0x34},
+                       0x34},
      14, 0},
     {0xE1,
      (const uint8_t[]){0xF0, 0x0A, 0x0F, 0x08, 0x08, 0x05, 0x34, 0x33, 0x4A, 0x39, 0x15, 0x15, 0x2D,
-                 0x33},
+                       0x33},
      14, 0},
     {0xF0, (const uint8_t[]){0x10}, 1, 0},
     {0xF3, (const uint8_t[]){0x10}, 1, 0},
@@ -197,9 +197,8 @@ static constexpr const st77916_lcd_init_cmd_t st77916_waveshare_185c_init_cmds[]
     {0xD9, (const uint8_t[]){0xAA}, 1, 0},
     {0xF3, (const uint8_t[]){0x01}, 1, 0},
     {0xF0, (const uint8_t[]){0x00}, 1, 0},
-    {0x21, (const uint8_t[]){0x00}, 1, 0},
     {0x11, (const uint8_t[]){0x00}, 1, 120},
-    {0x29, (const uint8_t[]){0x00}, 1, 0},
+    {0x35, (const uint8_t[]){0x00}, 1, 0},  // TEON: V-blanking tearing effect output
 };
 
 const st77916_vendor_config_t st77916_waveshare_185c_config = {

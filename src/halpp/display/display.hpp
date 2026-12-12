@@ -9,8 +9,10 @@
 #include <esp_lcd_types.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <optional>
 
 #include "espbase/esp_result.hpp"
+#include "espbase/gpio.hpp"
 #include "halpp/display/display_base.hpp"
 
 struct _lv_display_t;
@@ -49,6 +51,7 @@ class Display : public DisplayBase {
   bool is_lvgl_flushing() const { return is_flushing_; }
   void ensure_flushed() { xSemaphoreTake(flush_sem_, portMAX_DELAY); }
   void begin_direct();
+  void wait_for_te(uint32_t timeout_ms = 25);
 
   EspResult<> init_lvgl(void (*on_screen_timer_tick)() = nullptr);
   lv_display_t* get_lv_display() const { return lv_display_; }
@@ -93,6 +96,7 @@ class Display : public DisplayBase {
 
   static bool on_color_trans_done(esp_lcd_panel_io_handle_t panel_io,
                                   esp_lcd_panel_io_event_data_t* edata, void* user_ctx);
+  static void on_te_irq(void* arg);
 
  protected:
   constexpr Display() = default;
@@ -103,9 +107,14 @@ class Display : public DisplayBase {
   lv_display_t* lv_display_ = nullptr;
 
  private:
+  void init_te();
+
   uint64_t hardware_ready_time_us_ = 0;
   // Synchronization primitives for direct-display operations.
   SemaphoreHandle_t flush_sem_ = nullptr;
+  SemaphoreHandle_t te_sem_ = nullptr;
+  std::optional<GpioIsr> te_irq_;
+  bool waiting_for_frame_start_ = true;
   bool next_flush_is_last_ = false;
   bool is_flushing_ = false;
 
