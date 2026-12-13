@@ -23,7 +23,7 @@ static std::atomic<uint32_t> lock_wifi_off{0};
 static std::atomic<uint32_t> lock_hibernate{0};
 
 static EspTimer sleep_timer;
-static EspTimer deep_sleep_timer;
+static EspTimer screen_poweroff_timer;
 static EspTimer radio_timer;
 static EspTimer hibernate_timer;
 
@@ -96,13 +96,13 @@ static void on_sleep_timeout() {
     }
 
     if (pm_config.display_off_delay_ms > 0) {
-      // Trigger the hardware kill switch timer
-      deep_sleep_timer.start_once(pm_config.display_off_delay_ms);
+      // Wait for fade-out to complete before cutting backlight power
+      screen_poweroff_timer.start_once(pm_config.fade_out_ms + pm_config.display_off_delay_ms);
     }
   }
 }
 
-static void on_deep_sleep_timeout() {
+static void on_screen_poweroff_timeout() {
   if (is_locked(PowerLock::PreventScreenOff)) {
     return;  // Abort hardware shutdown, leave panel on
   }
@@ -145,7 +145,7 @@ void init_power_management(const PowerManagementConfig& config) {
 
   // Bind the callbacks directly to the timers without allocations
   sleep_timer.create<&on_sleep_timeout>("sleep_tmr");
-  deep_sleep_timer.create<&on_deep_sleep_timeout>("hw_off_tmr");
+  screen_poweroff_timer.create<&on_screen_poweroff_timeout>("scr_off_tmr");
   radio_timer.create<&on_radio_timeout>("radio_tmr");
   hibernate_timer.create<&on_hibernate_timeout>("hib_tmr");
 
@@ -173,7 +173,7 @@ bool wake_up_screen(int8_t level) {
     screen_sleeping = false;
 
     // Abort the hardware shutdown if we caught it mid-fade
-    deep_sleep_timer.stop();
+    screen_poweroff_timer.stop();
 
     if (panel_off) {
       panel_off = false;

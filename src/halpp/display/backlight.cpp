@@ -18,8 +18,8 @@ static ledc_clk_cfg_t get_ledc_clk_cfg(config::Display::ClockSource clock_source
       *src_clk_freq = 0;
       return LEDC_AUTO_CLK;
     case config::Display::ClockSource::PLL:
-#if CONFIG_IDF_TARGET_ESP32C6
       *src_clk_freq = 0;
+#if CONFIG_IDF_TARGET_ESP32C6
       return LEDC_USE_PLL_DIV_CLK;
 #else
       return LEDC_AUTO_CLK;
@@ -31,6 +31,7 @@ static ledc_clk_cfg_t get_ledc_clk_cfg(config::Display::ClockSource clock_source
       *src_clk_freq = 40000000;  // 40 MHz for XTAL
       return LEDC_USE_XTAL_CLK;
   }
+  *src_clk_freq = 0;
   return LEDC_AUTO_CLK;
 }
 
@@ -43,7 +44,7 @@ EspResult<> Backlight::begin() {
   }
   ESP_LOGD(TAG, "Initializing backlight...");
 
-  uint32_t src_clk_freq;
+  uint32_t src_clk_freq = 0;
   ledc_clk_cfg_t clk_cfg = get_ledc_clk_cfg(config::Display::BACKLIGHT_CLOCK_SOURCE, &src_clk_freq);
   uint32_t resolution = LEDC_TIMER_8_BIT;
   if (src_clk_freq != 0) {
@@ -79,7 +80,11 @@ EspResult<> Backlight::begin() {
 }
 
 EspResult<> Backlight::reset() {
+  if (channel_) {
+    channel_.fade_stop();
+  }
   ledc_fade_func_uninstall();
+  level_ = 0;
   channel_.reset();
   return timer_.reset();
 }
