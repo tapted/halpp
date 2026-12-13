@@ -75,8 +75,8 @@ void DppOverlay::show_on_main_loop(std::string_view uri, const DppOverlayConfig&
   lv_obj_set_size(backdrop, lv_pct(100), lv_pct(100));
   lv_obj_set_style_bg_color(backdrop, lv_color_hex(0x000000), LV_PART_MAIN);
   lv_obj_set_style_bg_opa(backdrop, LV_OPA_80, LV_PART_MAIN);
-  lv_obj_add_flag(backdrop, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_remove_flag(backdrop, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_clickable(backdrop, true);
+  lv_obj_set_scrollable(backdrop, false);
 
   lv_obj_add_event_cb(
       backdrop,
@@ -99,7 +99,7 @@ void DppOverlay::show_on_main_loop(std::string_view uri, const DppOverlayConfig&
   lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
   lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
   lv_obj_set_style_border_color(card, lv_color_hex(0x444444), LV_PART_MAIN);
-  lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(card, false);
   lv_obj_center(card);
 
 #if LV_USE_QRCODE

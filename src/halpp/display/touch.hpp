@@ -3,8 +3,7 @@
 #include <atomic>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_touch.h>
-#include <indev/lv_indev.h>
-#include <misc/lv_types.h>
+#include <lvgl.h>
 #include <optional>
 
 #include "espbase/esp_result.hpp"
