@@ -130,6 +130,7 @@ struct SharedDefaults {
   struct Touch {
     static constexpr uint8_t I2C_ADDRESS = 0x15;               // Default I2C address for CST816S
     static constexpr gpio_num_t PIN_INTERRUPT = GPIO_NUM_NC;   // Touch interrupt pin
+    static constexpr gpio_num_t PIN_RESET = GPIO_NUM_NC;       // Direct GPIO touch reset pin
     static constexpr uint32_t PIN_MASK_RESET = 0;              // EXIO reset pin bitmask
     static constexpr std::nullptr_t NEW_TOUCH_FUNC = nullptr;  // Override with esp_lcd_touch_new_i2c_*
   };
@@ -204,7 +205,7 @@ struct SharedDefaults {
   };
 };  // SharedDefaults
 
-#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S2
 struct Defaults : public SharedDefaults {
   struct SpiBus : public SharedDefaults::SpiBus {
     static constexpr gpio_num_t PIN_SERIAL_CLOCK = GPIO_NUM_40;
@@ -245,6 +246,25 @@ struct Defaults : public SharedDefaults {
     static constexpr gpio_num_t PIN_BCK = GPIO_NUM_48;
     static constexpr gpio_num_t PIN_WS = GPIO_NUM_38;
     static constexpr gpio_num_t PIN_MCLK = GPIO_NUM_2;
+  };
+};  // Defaults
+#endif
+
+#if CONFIG_IDF_TARGET_ESP32
+struct Defaults : public SharedDefaults {
+  struct System : public SharedDefaults::System {
+    static constexpr gpio_num_t PIN_BOOT = GPIO_NUM_0;
+  };
+  struct Usb : public SharedDefaults::Usb {
+    static constexpr gpio_num_t PIN_UART_TX = GPIO_NUM_1;
+    static constexpr gpio_num_t PIN_UART_RX = GPIO_NUM_3;
+  };
+  struct I2CConfig : public SharedDefaults::I2CConfig {
+    static constexpr gpio_num_t PIN_SDA = GPIO_NUM_21;
+    static constexpr gpio_num_t PIN_SCL = GPIO_NUM_22;
+  };
+  struct lvgl : public SharedDefaults::lvgl {
+    static constexpr uint8_t TASK_CORE_ID = 1;
   };
 };  // Defaults
 #endif

@@ -87,7 +87,7 @@ EspResult<void> Touch::begin(TouchInitFn driver_init_fn, void (*on_screen_touche
   esp_lcd_touch_config_t tp_config = {
       .x_max = Config::MAX_X,
       .y_max = Config::MAX_Y,
-      .rst_gpio_num = GPIO_NUM_NC,
+      .rst_gpio_num = config::Touch::PIN_RESET,
       // Managed directly via GpioIsr below to avoid esp_lcd_touch calling
       // gpio_install_isr_service(0) unconditionally (which spams ESP_LOGE when already installed)
       // and wiping out the pin's pull-up configuration.
