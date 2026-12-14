@@ -23,12 +23,14 @@ static_assert(AudioCfg::RX_TDM_SLOTS <= 16, "ESP-IDF I2S TDM supports at most 16
 // Resolves the TX STD slot bit width so TX and RX share an identical BCLK frequency.
 // Example: 4-slot 16-bit TDM RX = 64 * fs BCLK -> TX STD uses 2 x 32-bit slots = 64 * fs BCLK
 // while still accepting 16-bit PCM samples from Mixer.
+// Templated on Cfg so `if constexpr` discards the TDM static_assert when RX_TDM_SLOTS == 0.
+template <typename Cfg = AudioCfg>
 constexpr i2s_slot_bit_width_t resolve_tx_slot_bit_width() {
-  if constexpr (AudioCfg::TX_SLOT_BIT_WIDTH != I2S_SLOT_BIT_WIDTH_AUTO) {
-    return AudioCfg::TX_SLOT_BIT_WIDTH;
-  } else if constexpr (AudioCfg::RX_TDM_SLOTS > 0) {
+  if constexpr (Cfg::TX_SLOT_BIT_WIDTH != I2S_SLOT_BIT_WIDTH_AUTO) {
+    return Cfg::TX_SLOT_BIT_WIDTH;
+  } else if constexpr (Cfg::RX_TDM_SLOTS > 0) {
     constexpr uint32_t rx_frame_bits =
-        AudioCfg::RX_TDM_SLOTS * static_cast<uint32_t>(AudioCfg::MIC_BITS_PER_SAMPLE);
+        Cfg::RX_TDM_SLOTS * static_cast<uint32_t>(Cfg::MIC_BITS_PER_SAMPLE);
     constexpr uint32_t tx_slot_bits = rx_frame_bits / 2;
     static_assert(
         rx_frame_bits % 2 == 0 && (tx_slot_bits == 16 || tx_slot_bits == 24 || tx_slot_bits == 32),
