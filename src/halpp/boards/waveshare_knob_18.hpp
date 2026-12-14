@@ -110,6 +110,9 @@ struct WaveshareKnob18 : detail::Defaults {
     static constexpr uint16_t HEIGHT = 360;
     static constexpr uint8_t BACKLIGHT_DEFAULT = 90;
 
+    static constexpr bool MIRROR_X = true;
+    static constexpr bool MIRROR_Y = true;
+    
 #if __has_include(<esp_lcd_st77916.h>)
     static constexpr auto NEW_PANEL_FUNC = esp_lcd_new_panel_st77916;
     static constexpr const void* VENDOR_CONFIG = &display::vendors::st77916_waveshare_360x360_config;

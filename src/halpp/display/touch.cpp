@@ -21,9 +21,9 @@ static constexpr const char TAG[] = "TOUCH";
 namespace Config {
 constexpr uint16_t MAX_X = config::Display::WIDTH - 1;
 constexpr uint16_t MAX_Y = config::Display::HEIGHT - 1;
-constexpr bool SWAP_XY = false;
-constexpr bool MIRROR_X = false;
-constexpr bool MIRROR_Y = false;
+constexpr bool SWAP_XY = config::Display::SWAP_XY;
+constexpr bool MIRROR_X = config::Display::MIRROR_X;
+constexpr bool MIRROR_Y = config::Display::MIRROR_Y;
 }  // namespace Config
 
 namespace {
