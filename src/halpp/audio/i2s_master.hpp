@@ -30,12 +30,15 @@ class I2SMaster {
 
   EspResult<> maybe_allocate_i2s();
   void maybe_deallocate_i2s();
+  EspResult<> maybe_allocate_pdm_rx();
+  void maybe_deallocate_pdm_rx();
 
   std::mutex _mutex;
   int _tx_refs = 0;
   int _rx_refs = 0;
 
   bool _i2s_allocated = false;
+  bool _pdm_rx_allocated = false;
   bool _tx_enabled = false;
   bool _rx_enabled = false;
 

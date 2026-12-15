@@ -182,9 +182,15 @@ struct SharedDefaults {
     static constexpr gpio_num_t PIN_MCLK = GPIO_NUM_NC;      // I2S Master Clock (MCLK)
 
     static constexpr uint8_t I2S_PORT = I2S_NUM_0;  // I2S port number
+    static constexpr uint8_t PDM_RX_PORT = I2S_NUM_0;  // I2S port for PDM RX (must be I2S_NUM_0 on ESP32-S3)
+    static constexpr gpio_num_t PIN_PDM_CLK = GPIO_NUM_NC;   // PDM Mic Clock
+    static constexpr gpio_num_t PIN_PDM_DATA = GPIO_NUM_NC;  // PDM Mic Data
+    static constexpr gpio_num_t PIN_I2S_MUX = GPIO_NUM_NC;   // Optional external I2S mux select (HIGH = this MCU)
+
     static constexpr i2s_data_bit_width_t BITS_PER_SAMPLE = I2S_DATA_BIT_WIDTH_16BIT;
     static constexpr i2s_data_bit_width_t MIC_BITS_PER_SAMPLE = BITS_PER_SAMPLE;
     static constexpr i2s_slot_mode_t SLOT_MODE = I2S_SLOT_MODE_STEREO;
+    static constexpr i2s_slot_mode_t MIC_SLOT_MODE = SLOT_MODE;
 
     static constexpr uint8_t SPEAKER_I2C_ADDRESS = 0x18;  // Default I2C address for ES8311
     static constexpr uint8_t MIC_I2C_ADDRESS = 0x40;      // Default I2C address for ES7210
@@ -192,14 +198,16 @@ struct SharedDefaults {
     // Default to stereo. Usually the mic and speaker channels need to match in i2s. If you have
     // two mics, this will need to be true even if you have a mono speaker.
     static constexpr bool IS_STEREO = true;
+    static constexpr bool MIC_IS_STEREO = true;
     static constexpr uint8_t MAX_MIXER_STREAMS = 4;
 
     // Shared clock multiplier (256 for 16/32-bit, 384 for 24-bit)
     static constexpr i2s_mclk_multiple_t MCLK_MULTIPLE = I2S_MCLK_MULTIPLE_256;
 
-    // TX slot width override for Standard mode (I2S_SLOT_BIT_WIDTH_AUTO derives the width
-    // automatically: matches BITS_PER_SAMPLE in STD mode, or widens to match RX TDM BCLK).
+    // TX/RX slot width overrides for Standard mode (I2S_SLOT_BIT_WIDTH_AUTO derives the width
+    // automatically: matches BITS_PER_SAMPLE in STD mode, or widens TX to match RX TDM BCLK).
     static constexpr i2s_slot_bit_width_t TX_SLOT_BIT_WIDTH = I2S_SLOT_BIT_WIDTH_AUTO;
+    static constexpr i2s_slot_bit_width_t RX_SLOT_BIT_WIDTH = I2S_SLOT_BIT_WIDTH_AUTO;
     static constexpr uint8_t RX_TDM_SLOTS = 0;       // 0 = Standard I2S RX
     static constexpr uint16_t RX_TDM_SLOT_MASK = 0;  // Ignored when RX_TDM_SLOTS == 0
   };

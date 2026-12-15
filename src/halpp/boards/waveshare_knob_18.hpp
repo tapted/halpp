@@ -215,9 +215,11 @@ struct WaveshareKnob18 : detail::Defaults {
     static constexpr gpio_num_t PIN_DATA_OUT = GPIO_NUM_41;    // S3_I2S_DAC_DIN
     static constexpr gpio_num_t PIN_DATA_IN = GPIO_NUM_NC;     // Mic is PDM, not I2S STD
 
-    // PDM Digital Microphone (MSM261D4030H1CPM)
+    // PDM Digital Microphone (MSM261D4030H1CPM, L/R tied to GND = mono Left)
     static constexpr gpio_num_t PIN_PDM_CLK = GPIO_NUM_45;   // PDM_MIC_SCK
     static constexpr gpio_num_t PIN_PDM_DATA = GPIO_NUM_46;  // PDM_MIC_DATA
+    static constexpr i2s_slot_mode_t MIC_SLOT_MODE = I2S_SLOT_MODE_MONO;
+    static constexpr bool MIC_IS_STEREO = false;
   };
 };  // struct WaveshareKnob18
 

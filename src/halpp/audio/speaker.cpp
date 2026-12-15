@@ -22,8 +22,16 @@ EspResult<> Speaker::start_tx() {
     return err.log(TAG, "init_default");
   }
 
-  // Prep the GPIO for the Amp Enable pin.
-  gpio_set_direction(config_.amp_enable_pin, GPIO_MODE_OUTPUT);  // log error?
+  // Claim external I2S mux if configured (e.g. CH445P on dual-MCU boards: HIGH = this MCU).
+  if (config_.i2s_mux_pin != GPIO_NUM_NC) {
+    gpio_set_direction(config_.i2s_mux_pin, GPIO_MODE_OUTPUT);
+    gpio_set_level(config_.i2s_mux_pin, 1);
+  }
+
+  // Prep the GPIO for the Amp Enable pin if present.
+  if (config_.amp_enable_pin != GPIO_NUM_NC) {
+    gpio_set_direction(config_.amp_enable_pin, GPIO_MODE_OUTPUT);  // log error?
+  }
 
   return set_amp_enable(true);
 }
@@ -47,6 +55,7 @@ EspResult<> Speaker::end_tx(bool for_powerdown) {
 }
 
 EspResult<> Speaker::set_amp_enable(bool enable) {
+  if (config_.amp_enable_pin == GPIO_NUM_NC) return ESP_OK;
   // Amp enable pin is typically active high (1 = on, 0 = muted)
   return gpio_set_level(config_.amp_enable_pin, enable ? 1 : 0);
 }

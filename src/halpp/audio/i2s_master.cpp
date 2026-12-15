@@ -6,6 +6,9 @@
 #if SOC_I2S_SUPPORTS_TDM
 #include <driver/i2s_tdm.h>
 #endif
+#if SOC_I2S_SUPPORTS_PDM_RX
+#include <driver/i2s_pdm.h>
+#endif
 
 #include "halpp/config.hpp"
 
@@ -16,8 +19,19 @@ namespace {
 
 using AudioCfg = halpp::config::Audio;
 
-static_assert(AudioCfg::SAMPLE_RATE == AudioCfg::MIC_SAMPLE_RATE,
+constexpr bool HAS_TX = AudioCfg::PIN_DATA_OUT != GPIO_NUM_NC;
+constexpr bool HAS_STD_RX = AudioCfg::PIN_DATA_IN != GPIO_NUM_NC;
+constexpr bool HAS_PDM_RX =
+    AudioCfg::PIN_PDM_CLK != GPIO_NUM_NC && AudioCfg::PIN_PDM_DATA != GPIO_NUM_NC;
+constexpr bool HAS_RX = HAS_STD_RX || HAS_PDM_RX;
+constexpr bool IS_FULL_DUPLEX = HAS_TX && HAS_STD_RX;
+
+static_assert(!(HAS_STD_RX && HAS_PDM_RX),
+              "Configure either I2S STD/TDM RX (PIN_DATA_IN) or PDM RX (PIN_PDM_CLK/DATA), not both.");
+static_assert(!IS_FULL_DUPLEX || AudioCfg::SAMPLE_RATE == AudioCfg::MIC_SAMPLE_RATE,
               "Full-duplex I2SMaster shares LRCK: SAMPLE_RATE and MIC_SAMPLE_RATE must match.");
+static_assert(!HAS_PDM_RX || !HAS_TX || AudioCfg::PDM_RX_PORT != AudioCfg::I2S_PORT,
+              "PDM RX and STD TX cannot share one I2S port; assign distinct I2S_PORT and PDM_RX_PORT.");
 static_assert(AudioCfg::RX_TDM_SLOTS <= 16, "ESP-IDF I2S TDM supports at most 16 slots.");
 
 // Resolves the TX STD slot bit width so TX and RX share an identical BCLK frequency.
@@ -115,8 +129,8 @@ static i2s_tdm_config_t get_tdm_rx_cfg() {
 static i2s_std_config_t get_std_rx_cfg() {
   i2s_std_config_t cfg = {
       .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(AudioCfg::MIC_SAMPLE_RATE),
-      .slot_cfg =
-          I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(AudioCfg::MIC_BITS_PER_SAMPLE, AudioCfg::SLOT_MODE),
+      .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(AudioCfg::MIC_BITS_PER_SAMPLE,
+                                                      AudioCfg::MIC_SLOT_MODE),
       .gpio_cfg =
           {
               .mclk = AudioCfg::PIN_MCLK,
@@ -128,6 +142,10 @@ static i2s_std_config_t get_std_rx_cfg() {
           },
   };
   cfg.clk_cfg.mclk_multiple = AudioCfg::MCLK_MULTIPLE;
+  if constexpr (AudioCfg::RX_SLOT_BIT_WIDTH != I2S_SLOT_BIT_WIDTH_AUTO) {
+    cfg.slot_cfg.slot_bit_width = AudioCfg::RX_SLOT_BIT_WIDTH;
+    cfg.slot_cfg.ws_width = static_cast<uint32_t>(AudioCfg::RX_SLOT_BIT_WIDTH);
+  }
   return cfg;
 }
 
@@ -145,10 +163,6 @@ EspResult<> init_rx_channel(i2s_chan_handle_t rx_handle) {
     return i2s_channel_init_std_mode(rx_handle, &cfg);
   }
 }
-
-constexpr bool HAS_TX = AudioCfg::PIN_DATA_OUT != GPIO_NUM_NC;
-constexpr bool HAS_RX = AudioCfg::PIN_DATA_IN != GPIO_NUM_NC;
-constexpr bool IS_FULL_DUPLEX = HAS_TX && HAS_RX;
 
 }  // namespace
 
@@ -184,11 +198,19 @@ EspResult<> I2SMaster::retain_rx(i2s_chan_handle_t* out_handle) {
   if constexpr (!HAS_RX) {
     return EspError(ESP_ERR_NOT_SUPPORTED).log(TAG, "I2S RX pin is not configured");
   }
-  if (EspError err = maybe_allocate_i2s()) return err;
+  if constexpr (HAS_PDM_RX) {
+    if (EspError err = maybe_allocate_pdm_rx()) return err;
+  } else {
+    if (EspError err = maybe_allocate_i2s()) return err;
+  }
 
   if (!_rx_enabled) {
     if (EspError err = i2s_channel_enable(_rx_handle)) {
-      maybe_deallocate_i2s();
+      if constexpr (HAS_PDM_RX) {
+        maybe_deallocate_pdm_rx();
+      } else {
+        maybe_deallocate_i2s();
+      }
       return err.log(TAG, "Failed to enable I2S RX channel");
     }
     _rx_enabled = true;
@@ -225,7 +247,11 @@ void I2SMaster::release_rx() {
       _rx_enabled = false;
     }
   }
-  maybe_deallocate_i2s();
+  if constexpr (HAS_PDM_RX) {
+    maybe_deallocate_pdm_rx();
+  } else {
+    maybe_deallocate_i2s();
+  }
 }
 
 EspResult<> I2SMaster::maybe_allocate_i2s() {
@@ -234,22 +260,24 @@ EspResult<> I2SMaster::maybe_allocate_i2s() {
   i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(AudioCfg::I2S_PORT, I2S_ROLE_MASTER);
   chan_cfg.auto_clear = true;
   if (EspError err = i2s_new_channel(&chan_cfg, HAS_TX ? &_tx_handle : nullptr,
-                                     HAS_RX ? &_rx_handle : nullptr)) {
+                                     HAS_STD_RX ? &_rx_handle : nullptr)) {
     return err.log(TAG, "Failed to allocate I2S channel");
   }
 
   auto cleanup = [this]() {
-    if (_rx_enabled) {
-      i2s_channel_disable(_rx_handle);
-      _rx_enabled = false;
+    if constexpr (HAS_STD_RX) {
+      if (_rx_enabled) {
+        i2s_channel_disable(_rx_handle);
+        _rx_enabled = false;
+      }
+      if (_rx_handle) {
+        i2s_del_channel(_rx_handle);
+        _rx_handle = nullptr;
+      }
     }
     if (_tx_enabled) {
       i2s_channel_disable(_tx_handle);
       _tx_enabled = false;
-    }
-    if (_rx_handle) {
-      i2s_del_channel(_rx_handle);
-      _rx_handle = nullptr;
     }
     if (_tx_handle) {
       i2s_del_channel(_tx_handle);
@@ -272,7 +300,7 @@ EspResult<> I2SMaster::maybe_allocate_i2s() {
     }
   }
 
-  if constexpr (HAS_RX) {
+  if constexpr (HAS_STD_RX) {
     if (EspError err = init_rx_channel(_rx_handle)) {
       cleanup();
       return err.log(TAG, "Failed to initialize I2S RX channel");
@@ -290,33 +318,92 @@ EspResult<> I2SMaster::maybe_allocate_i2s() {
   }
 
   _i2s_allocated = true;
-  ESP_LOGI(TAG, "I2S allocated (full_duplex=%d, TX=master, RX=%s)", IS_FULL_DUPLEX ? 1 : 0,
-           IS_FULL_DUPLEX ? "slave" : (HAS_RX ? "master" : "none"));
+  ESP_LOGI(TAG, "I2S allocated (port=%u, full_duplex=%d, TX=master, RX=%s)",
+           static_cast<unsigned>(AudioCfg::I2S_PORT), IS_FULL_DUPLEX ? 1 : 0,
+           IS_FULL_DUPLEX ? "slave" : (HAS_STD_RX ? "master" : "none"));
   return ESP_OK;
 }
 
 void I2SMaster::maybe_deallocate_i2s() {
-  if (_tx_refs != 0 || _rx_refs != 0) return;
+  if (_tx_refs != 0 || (HAS_STD_RX && _rx_refs != 0)) return;
 
   if (_i2s_allocated) {
-    ESP_LOGI(TAG, "All audio users released. Tearing down I2S.");
-    if (_rx_enabled) {
-      i2s_channel_disable(_rx_handle);
-      _rx_enabled = false;
+    ESP_LOGI(TAG, "All I2S port %u users released. Tearing down.",
+             static_cast<unsigned>(AudioCfg::I2S_PORT));
+    if constexpr (HAS_STD_RX) {
+      if (_rx_enabled) {
+        i2s_channel_disable(_rx_handle);
+        _rx_enabled = false;
+      }
+      if (_rx_handle) {
+        i2s_del_channel(_rx_handle);
+        _rx_handle = nullptr;
+      }
     }
     if (_tx_enabled) {
       i2s_channel_disable(_tx_handle);
       _tx_enabled = false;
-    }
-    if (_rx_handle) {
-      i2s_del_channel(_rx_handle);
-      _rx_handle = nullptr;
     }
     if (_tx_handle) {
       i2s_del_channel(_tx_handle);
       _tx_handle = nullptr;
     }
     _i2s_allocated = false;
+  }
+}
+
+EspResult<> I2SMaster::maybe_allocate_pdm_rx() {
+  if (_pdm_rx_allocated) return ESP_OK;
+
+#if SOC_I2S_SUPPORTS_PDM_RX
+  i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(AudioCfg::PDM_RX_PORT, I2S_ROLE_MASTER);
+  if (EspError err = i2s_new_channel(&chan_cfg, nullptr, &_rx_handle)) {
+    return err.log(TAG, "Failed to allocate PDM RX I2S channel");
+  }
+
+  i2s_pdm_rx_config_t pdm_cfg = {
+      .clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(AudioCfg::MIC_SAMPLE_RATE),
+      .slot_cfg =
+          I2S_PDM_RX_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, AudioCfg::MIC_SLOT_MODE),
+      .gpio_cfg =
+          {
+              .clk = AudioCfg::PIN_PDM_CLK,
+              .din = AudioCfg::PIN_PDM_DATA,
+              .invert_flags = {.clk_inv = false},
+          },
+  };
+
+  if (EspError err = i2s_channel_init_pdm_rx_mode(_rx_handle, &pdm_cfg)) {
+    i2s_del_channel(_rx_handle);
+    _rx_handle = nullptr;
+    return err.log(TAG, "Failed to initialize PDM RX channel");
+  }
+
+  _pdm_rx_allocated = true;
+  ESP_LOGI(TAG, "I2S PDM RX allocated (port=%u, rate=%lu Hz, mode=%s)",
+           static_cast<unsigned>(AudioCfg::PDM_RX_PORT),
+           static_cast<unsigned long>(AudioCfg::MIC_SAMPLE_RATE),
+           AudioCfg::MIC_SLOT_MODE == I2S_SLOT_MODE_MONO ? "mono" : "stereo");
+  return ESP_OK;
+#else
+  return EspError(ESP_ERR_NOT_SUPPORTED).log(TAG, "Target does not support I2S PDM RX");
+#endif
+}
+
+void I2SMaster::maybe_deallocate_pdm_rx() {
+  if (_rx_refs != 0) return;
+
+  if (_pdm_rx_allocated) {
+    ESP_LOGI(TAG, "All PDM RX users released. Tearing down.");
+    if (_rx_enabled) {
+      i2s_channel_disable(_rx_handle);
+      _rx_enabled = false;
+    }
+    if (_rx_handle) {
+      i2s_del_channel(_rx_handle);
+      _rx_handle = nullptr;
+    }
+    _pdm_rx_allocated = false;
   }
 }
 

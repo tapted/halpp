@@ -17,6 +17,7 @@ class Speaker {
     i2s_data_bit_width_t bits_per_sample = halpp::config::Audio::BITS_PER_SAMPLE;
     uint8_t default_volume = halpp::config::Audio::DEFAULT_VOLUME;
     gpio_num_t amp_enable_pin = halpp::config::Audio::PIN_AMP_ENABLE;
+    gpio_num_t i2s_mux_pin = halpp::config::Audio::PIN_I2S_MUX;
     bool is_stereo = halpp::config::Audio::IS_STEREO;
   };
 
@@ -45,10 +46,11 @@ class Speaker {
   constexpr Speaker() = default;
   explicit Speaker(Config config) : config_(config) {}
 
-  virtual EspResult<> on_set_hardware_volume(uint8_t percent) = 0;
-  virtual EspResult<> init_default(uint8_t i2c_address) = 0;
-  virtual EspResult<> reset() = 0;
-  virtual EspResult<> powerdown() = 0;
+  // Default no-op hooks for stateless I2S DACs/amps without an I2C control plane
+  virtual EspResult<> on_set_hardware_volume(uint8_t /*percent*/) { return ESP_OK; }
+  virtual EspResult<> init_default(uint8_t /*i2c_address*/) { return ESP_OK; }
+  virtual EspResult<> reset() { return ESP_OK; }
+  virtual EspResult<> powerdown() { return ESP_OK; }
 
   Speaker(const Speaker&) = delete;
   Speaker& operator=(const Speaker&) = delete;

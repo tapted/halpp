@@ -56,11 +56,12 @@ class Microphone {
   constexpr Microphone() = default;
   explicit Microphone(Config config) : config_(config) {}
 
-  virtual EspResult<> on_set_hardware_gain(float gain_db) = 0;
-  virtual EspResult<> on_set_hardware_volume(int8_t volume_db) = 0;
-  virtual EspResult<> init_default(uint8_t i2c_address) = 0;
-  virtual EspResult<> reset() = 0;
-  virtual EspResult<> powerdown() = 0;
+  // Default no-op hooks for stateless I2S/PDM microphones without an I2C control plane
+  virtual EspResult<> on_set_hardware_gain(float /*gain_db*/) { return ESP_OK; }
+  virtual EspResult<> on_set_hardware_volume(int8_t /*volume_db*/) { return ESP_OK; }
+  virtual EspResult<> init_default(uint8_t /*i2c_address*/) { return ESP_OK; }
+  virtual EspResult<> reset() { return ESP_OK; }
+  virtual EspResult<> powerdown() { return ESP_OK; }
 
   Microphone(const Microphone&) = delete;
   Microphone& operator=(const Microphone&) = delete;
