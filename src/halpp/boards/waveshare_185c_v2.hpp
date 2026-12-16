@@ -160,7 +160,8 @@ struct Waveshare185CV2 : detail::Defaults {
     static constexpr gpio_num_t PIN_DATA_OUT = GPIO_NUM_47;  // Data to Speaker (ES8311)
     static constexpr gpio_num_t PIN_BCK = GPIO_NUM_48;       // I2S Bit Clock
 
-    // --- Waveshare ESP32-S3-Touch-LCD-1.85C V2 (ES7210 4-slot TDM + Hardware AEC) ---
+    // --- Waveshare ESP32-S3-Touch-LCD-1.85C V2 (ES8311 mono speaker + ES7210 4-slot TDM AEC) ---
+    static constexpr bool SPEAKER_IS_STEREO = false;      // Single mono speaker on ES8311
     static constexpr uint8_t SPEAKER_I2C_ADDRESS = 0x18;  // ES8311 DAC
     static constexpr uint8_t MIC_I2C_ADDRESS = 0x40;      // ES7210 ADC
     static constexpr uint8_t RX_TDM_SLOTS = 4;          // 4 x 16-bit slots -> 64 * fs BCLK

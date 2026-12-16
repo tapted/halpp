@@ -67,10 +67,11 @@ static_assert(AudioCfg::RX_TDM_SLOTS == 0 ||
               "Full-duplex BCLK mismatch: 2 * TX slot width must equal RX_TDM_SLOTS * RX bits.");
 
 static i2s_std_config_t get_std_tx_cfg() {
+  constexpr i2s_slot_mode_t tx_slot_mode =
+      AudioCfg::SPEAKER_IS_STEREO ? I2S_SLOT_MODE_STEREO : I2S_SLOT_MODE_MONO;
   i2s_std_config_t cfg = {
       .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(AudioCfg::SAMPLE_RATE),
-      .slot_cfg =
-          I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(AudioCfg::BITS_PER_SAMPLE, AudioCfg::SLOT_MODE),
+      .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(AudioCfg::BITS_PER_SAMPLE, tx_slot_mode),
       .gpio_cfg =
           {
               .mclk = AudioCfg::PIN_MCLK,
@@ -82,6 +83,11 @@ static i2s_std_config_t get_std_tx_cfg() {
           },
   };
   cfg.clk_cfg.mclk_multiple = AudioCfg::MCLK_MULTIPLE;
+  if constexpr (!AudioCfg::SPEAKER_IS_STEREO) {
+    // Duplicate each mono sample onto both Left and Right wire slots so mono DACs (e.g. ES8311)
+    // and stereo DACs driven in mono mode receive identical audio on both channels.
+    cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
+  }
 
   constexpr i2s_slot_bit_width_t tx_slot_width = resolve_tx_slot_bit_width();
   if constexpr (tx_slot_width != I2S_SLOT_BIT_WIDTH_AUTO) {
@@ -127,10 +133,11 @@ static i2s_tdm_config_t get_tdm_rx_cfg() {
 #endif
 
 static i2s_std_config_t get_std_rx_cfg() {
+  constexpr i2s_slot_mode_t rx_slot_mode =
+      AudioCfg::MIC_IS_STEREO ? I2S_SLOT_MODE_STEREO : I2S_SLOT_MODE_MONO;
   i2s_std_config_t cfg = {
       .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(AudioCfg::MIC_SAMPLE_RATE),
-      .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(AudioCfg::MIC_BITS_PER_SAMPLE,
-                                                      AudioCfg::MIC_SLOT_MODE),
+      .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(AudioCfg::MIC_BITS_PER_SAMPLE, rx_slot_mode),
       .gpio_cfg =
           {
               .mclk = AudioCfg::PIN_MCLK,
@@ -361,10 +368,11 @@ EspResult<> I2SMaster::maybe_allocate_pdm_rx() {
     return err.log(TAG, "Failed to allocate PDM RX I2S channel");
   }
 
+  constexpr i2s_slot_mode_t pdm_slot_mode =
+      AudioCfg::MIC_IS_STEREO ? I2S_SLOT_MODE_STEREO : I2S_SLOT_MODE_MONO;
   i2s_pdm_rx_config_t pdm_cfg = {
       .clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(AudioCfg::MIC_SAMPLE_RATE),
-      .slot_cfg =
-          I2S_PDM_RX_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, AudioCfg::MIC_SLOT_MODE),
+      .slot_cfg = I2S_PDM_RX_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, pdm_slot_mode),
       .gpio_cfg =
           {
               .clk = AudioCfg::PIN_PDM_CLK,
@@ -383,7 +391,7 @@ EspResult<> I2SMaster::maybe_allocate_pdm_rx() {
   ESP_LOGI(TAG, "I2S PDM RX allocated (port=%u, rate=%lu Hz, mode=%s)",
            static_cast<unsigned>(AudioCfg::PDM_RX_PORT),
            static_cast<unsigned long>(AudioCfg::MIC_SAMPLE_RATE),
-           AudioCfg::MIC_SLOT_MODE == I2S_SLOT_MODE_MONO ? "mono" : "stereo");
+           AudioCfg::MIC_IS_STEREO ? "stereo" : "mono");
   return ESP_OK;
 #else
   return EspError(ESP_ERR_NOT_SUPPORTED).log(TAG, "Target does not support I2S PDM RX");

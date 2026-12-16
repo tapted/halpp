@@ -18,7 +18,7 @@ class Speaker {
     uint8_t default_volume = halpp::config::Audio::DEFAULT_VOLUME;
     gpio_num_t amp_enable_pin = halpp::config::Audio::PIN_AMP_ENABLE;
     gpio_num_t i2s_mux_pin = halpp::config::Audio::PIN_I2S_MUX;
-    bool is_stereo = halpp::config::Audio::IS_STEREO;
+    bool is_stereo = halpp::config::Audio::SPEAKER_IS_STEREO;
   };
 
   const Config& config() const { return config_; }

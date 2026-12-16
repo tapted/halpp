@@ -189,15 +189,14 @@ struct SharedDefaults {
 
     static constexpr i2s_data_bit_width_t BITS_PER_SAMPLE = I2S_DATA_BIT_WIDTH_16BIT;
     static constexpr i2s_data_bit_width_t MIC_BITS_PER_SAMPLE = BITS_PER_SAMPLE;
-    static constexpr i2s_slot_mode_t SLOT_MODE = I2S_SLOT_MODE_STEREO;
-    static constexpr i2s_slot_mode_t MIC_SLOT_MODE = SLOT_MODE;
 
     static constexpr uint8_t SPEAKER_I2C_ADDRESS = 0x18;  // Default I2C address for ES8311
     static constexpr uint8_t MIC_I2C_ADDRESS = 0x40;      // Default I2C address for ES7210
 
-    // Default to stereo. Usually the mic and speaker channels need to match in i2s. If you have
-    // two mics, this will need to be true even if you have a mono speaker.
-    static constexpr bool IS_STEREO = true;
+    // Independent speaker and mic channel counts; I2S TX/RX slot modes are derived from these
+    // automatically (in full-duplex TDM mode, TX_SLOT_BIT_WIDTH matches BCLK even when
+    // SPEAKER_IS_STEREO is false).
+    static constexpr bool SPEAKER_IS_STEREO = true;
     static constexpr bool MIC_IS_STEREO = true;
     static constexpr uint8_t MAX_MIXER_STREAMS = 4;
 

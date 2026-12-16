@@ -16,6 +16,7 @@ struct Defaults {
     static constexpr uint8_t DEFAULT_VOLUME = 70;
     static constexpr uint32_t SAMPLE_RATE = 16000;
     static constexpr uint32_t MIC_SAMPLE_RATE = 16000;
+    static constexpr bool SPEAKER_IS_STEREO = false;
     static constexpr bool MIC_IS_STEREO = true;
     static constexpr uint8_t RX_TDM_SLOTS = 0;
     static constexpr uint16_t RX_TDM_SLOT_MASK = 0;
