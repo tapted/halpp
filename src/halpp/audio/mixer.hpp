@@ -63,10 +63,14 @@ class Mixer {
 
  private:
   struct Stream {
+    static constexpr int32_t kUnityGainQ30 = 1 << 30;
+
     esp_audio_render_stream_handle_t handle = nullptr;
+    int16_t* scratch_buf = nullptr;
+    size_t scratch_capacity = 0;  // capacity in int16_t samples
     std::atomic<float> target_gain{1.0f};
     std::atomic<uint32_t> ramp_samples{0};
-    float current_gain = 1.0f;
+    int32_t current_gain_q30 = kUnityGainQ30;
     uint32_t sample_rate = 16000;
     uint8_t channels = 1;
     bool apply_master_volume = true;

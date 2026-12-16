@@ -2,20 +2,129 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <esp_audio_render.h>
 #include <esp_gmf_bit_cvt.h>
 #include <esp_gmf_ch_cvt.h>
 #include <esp_gmf_pool.h>
 #include <esp_gmf_rate_cvt.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <numbers>
 
 #include "halpp/audio/speaker.hpp"
 
+#if defined(__GNUC__) && !defined(__clang__)
+#define HALPP_MIXER_HOT [[gnu::optimize("O3")]]
+#else
+#define HALPP_MIXER_HOT
+#endif
+
 static constexpr char TAG[] = "GMF_MIXER";
 static constexpr uint32_t TONE_SAMPLE_RATE = 12000;  // 12kHz sample rate for tone generation
 
 namespace halpp::audio {
+
+namespace {
+
+// Steady-state Q15 scaling (gain_q15 in [0, 32768]).
+// Compiled at -O3 with 4x unrolled 32-bit packed loads/stores when aligned, halving
+// PSRAM read traffic (2 samples per 32-bit load) and letting GCC emit Xtensa hardware loops.
+HALPP_MIXER_HOT void scale_pcm_q15(int16_t* __restrict dst, const int16_t* __restrict src,
+                                   size_t count, int32_t gain_q15) noexcept {
+  size_t i = 0;
+
+  if (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 3u) == 0u) {
+    const uint8_t* __restrict s8 =
+        static_cast<const uint8_t*>(__builtin_assume_aligned(src, 4));
+    uint8_t* __restrict d8 = static_cast<uint8_t*>(__builtin_assume_aligned(dst, 4));
+
+    auto scale_pair = [gain_q15](uint32_t w) noexcept -> uint32_t {
+      const int32_t lo = static_cast<int16_t>(w);
+      const int32_t hi = static_cast<int16_t>(w >> 16);
+      const uint32_t slo = static_cast<uint16_t>((lo * gain_q15) >> 15);
+      const uint32_t shi = static_cast<uint16_t>((hi * gain_q15) >> 15);
+      return slo | (shi << 16);
+    };
+
+    const size_t n8 = count & ~size_t{7};
+    for (; i < n8; i += 8) {
+      uint32_t w0, w1, w2, w3;
+      std::memcpy(&w0, s8 + (i + 0) * 2, 4);
+      std::memcpy(&w1, s8 + (i + 2) * 2, 4);
+      std::memcpy(&w2, s8 + (i + 4) * 2, 4);
+      std::memcpy(&w3, s8 + (i + 6) * 2, 4);
+      w0 = scale_pair(w0);
+      w1 = scale_pair(w1);
+      w2 = scale_pair(w2);
+      w3 = scale_pair(w3);
+      std::memcpy(d8 + (i + 0) * 2, &w0, 4);
+      std::memcpy(d8 + (i + 2) * 2, &w1, 4);
+      std::memcpy(d8 + (i + 4) * 2, &w2, 4);
+      std::memcpy(d8 + (i + 6) * 2, &w3, 4);
+    }
+
+    const size_t n2 = count & ~size_t{1};
+    for (; i < n2; i += 2) {
+      uint32_t w;
+      std::memcpy(&w, s8 + i * 2, 4);
+      w = scale_pair(w);
+      std::memcpy(d8 + i * 2, &w, 4);
+    }
+  }
+
+  for (; i < count; ++i) {
+    dst[i] = static_cast<int16_t>((static_cast<int32_t>(src[i]) * gain_q15) >> 15);
+  }
+}
+
+// Branchless fixed-point Q15.15 gain ramp: advances g_q30 toward target_q30 by step_q30
+// per sample, snapping cleanly to target_q30 and handing any remaining samples to the
+// steady-state Q15 path.
+HALPP_MIXER_HOT int32_t scale_pcm_ramp_q15(int16_t* __restrict dst, const int16_t* __restrict src,
+                                           size_t count, int32_t g_q30, int32_t target_q30,
+                                           int32_t step_q30) noexcept {
+  const int32_t diff = target_q30 - g_q30;
+  const int32_t abs_diff = (diff >= 0) ? diff : -diff;
+  const size_t steps_needed =
+      static_cast<size_t>((static_cast<int64_t>(abs_diff) + step_q30 - 1) / step_q30);
+  const size_t ramp_n = std::min(count, steps_needed);
+  const int32_t signed_step = (diff >= 0) ? step_q30 : -step_q30;
+
+  const bool reaches_target = (ramp_n == steps_needed && ramp_n > 0);
+  const size_t loop_n = reaches_target ? (ramp_n - 1) : ramp_n;
+
+  for (size_t i = 0; i < loop_n; ++i) {
+    g_q30 += signed_step;
+    dst[i] = static_cast<int16_t>((static_cast<int32_t>(src[i]) * (g_q30 >> 15)) >> 15);
+  }
+
+  if (reaches_target) {
+    g_q30 = target_q30;
+    const int32_t target_q15 = target_q30 >> 15;
+    dst[loop_n] = static_cast<int16_t>((static_cast<int32_t>(src[loop_n]) * target_q15) >> 15);
+
+    const size_t tail = count - ramp_n;
+    if (tail > 0) {
+      if (target_q15 == 0) {
+        std::memset(dst + ramp_n, 0, tail * sizeof(int16_t));
+      } else {
+        scale_pcm_q15(dst + ramp_n, src + ramp_n, tail, target_q15);
+      }
+    }
+  }
+
+  return g_q30;
+}
+
+template <typename Fn>
+[[gnu::noinline]] void run_with_stack_fallback(Fn&& fn) {
+  constexpr size_t kFallbackSamples = 240;
+  alignas(16) int16_t stack_fallback[kFallbackSamples];
+  fn(stack_fallback, kFallbackSamples);
+}
+
+}  // namespace
 
 static int create_default_pool(esp_gmf_pool_handle_t* pool) {
   *pool = NULL;
@@ -171,6 +280,11 @@ void Mixer::end() {
         esp_audio_render_stream_close(streams_[i].handle);
         streams_[i].handle = nullptr;
       }
+      if (streams_[i].scratch_buf) {
+        heap_caps_free(streams_[i].scratch_buf);
+        streams_[i].scratch_buf = nullptr;
+        streams_[i].scratch_capacity = 0;
+      }
     }
   }
 
@@ -197,7 +311,7 @@ int Mixer::acquire_stream(bool apply_master_volume, uint32_t sample_rate, uint8_
       streams_[i].apply_master_volume = apply_master_volume;
       streams_[i].target_gain.store(1.0f, std::memory_order_release);
       streams_[i].ramp_samples.store(0, std::memory_order_release);
-      streams_[i].current_gain = 1.0f;
+      streams_[i].current_gain_q30 = Stream::kUnityGainQ30;
 
       // Resolve the actual stream parameters (fallback to speaker hardware config if 0)
       uint32_t actual_sample_rate = (sample_rate > 0) ? sample_rate : speaker_.config().sample_rate;
@@ -217,6 +331,20 @@ int Mixer::acquire_stream(bool apply_master_volume, uint32_t sample_rate, uint8_
       // Open the stream with the exact format of your source data!
       esp_audio_render_err_t err = esp_audio_render_stream_open(streams_[i].handle, &in_info);
       if (err == ESP_AUDIO_RENDER_ERR_OK) {
+        // Allocate a transient 20 ms 16-byte-aligned scratch buffer for gain scaling
+        // (e.g., 3840 B at 48 kHz stereo, 640 B at 16 kHz mono). Freed on release_stream()
+        // so idle streams consume zero RAM, while allowing 1 write per 20 ms chunk with
+        // zero caller-stack footprint.
+        const size_t scratch_samples = std::max<size_t>(
+            240, (static_cast<size_t>(actual_sample_rate) / 50) * actual_channels);
+        const size_t scratch_bytes = scratch_samples * sizeof(int16_t);
+        void* buf = heap_caps_aligned_alloc(16, scratch_bytes,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!buf) {
+          buf = heap_caps_aligned_alloc(16, scratch_bytes, MALLOC_CAP_8BIT);
+        }
+        streams_[i].scratch_buf = static_cast<int16_t*>(buf);
+        streams_[i].scratch_capacity = buf ? scratch_samples : 0;
         return i;
       } else {
         ESP_LOGE(TAG, "Failed to open stream %d: %d", i, err);
@@ -233,10 +361,15 @@ void Mixer::release_stream(int stream_index) {
   if (streams_[stream_index].handle && streams_[stream_index].in_use) {
     esp_audio_render_stream_flush(streams_[stream_index].handle);
     esp_audio_render_stream_close(streams_[stream_index].handle);
+    if (streams_[stream_index].scratch_buf) {
+      heap_caps_free(streams_[stream_index].scratch_buf);
+      streams_[stream_index].scratch_buf = nullptr;
+      streams_[stream_index].scratch_capacity = 0;
+    }
     streams_[stream_index].in_use = false;
     streams_[stream_index].target_gain.store(1.0f, std::memory_order_release);
     streams_[stream_index].ramp_samples.store(0, std::memory_order_release);
-    streams_[stream_index].current_gain = 1.0f;
+    streams_[stream_index].current_gain_q30 = Stream::kUnityGainQ30;
   }
 }
 
@@ -279,50 +412,75 @@ size_t Mixer::write_chunk(int stream_index, const int16_t* samples, size_t count
       std::clamp(s.target_gain.load(std::memory_order_acquire) *
                      (s.apply_master_volume ? master_volume_ : 1.0f),
                  0.0f, 1.0f);
+  const int32_t desired_q30 = std::clamp<int32_t>(
+      static_cast<int32_t>(desired_gain * static_cast<float>(Stream::kUnityGainQ30) + 0.5f), 0,
+      Stream::kUnityGainQ30);
 
   esp_audio_render_err_t err = ESP_AUDIO_RENDER_ERR_OK;
-  if (desired_gain == 1.0f && s.current_gain == 1.0f) {
-    err = esp_audio_render_stream_write(s.handle, const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(samples)),
-                                        count * sizeof(int16_t));
+  if (desired_q30 == Stream::kUnityGainQ30 && s.current_gain_q30 == Stream::kUnityGainQ30) {
+    err = esp_audio_render_stream_write(
+        s.handle, const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(samples)),
+        count * sizeof(int16_t));
   } else {
-    constexpr size_t kScaleChunkSamples = 480;  // 960 bytes on stack (30 ms @ 16k mono, 5 ms @ 48k stereo)
-    int16_t scaled[kScaleChunkSamples];
-    const uint32_t ramp = s.ramp_samples.load(std::memory_order_acquire);
-    const float max_step = (ramp > 0) ? (1.0f / static_cast<float>(ramp)) : 1.0f;
-
-    size_t offset = 0;
-    while (offset < count) {
-      const size_t n = std::min(kScaleChunkSamples, count - offset);
-      float g = s.current_gain;
-      if (g == desired_gain) {
-        if (g == 0.0f) {
-          std::fill_n(scaled, n, int16_t{0});
-        } else {
-          // Steady-state Q15 integer gain scaling avoids per-sample float conversions.
-          const int32_t gain_q15 = static_cast<int32_t>(g * 32768.0f + 0.5f);
-          const int16_t* __restrict src = samples + offset;
-          for (size_t i = 0; i < n; ++i) {
-            scaled[i] = static_cast<int16_t>((static_cast<int32_t>(src[i]) * gain_q15) >> 15);
-          }
+    auto write_scaled = [&](int16_t* const buf, const size_t buf_cap) {
+      if (desired_q30 == 0 && s.current_gain_q30 == 0) {
+        // Muted steady state: zero scratch buffer once and reuse across sub-chunks.
+        std::memset(buf, 0, std::min(buf_cap, count) * sizeof(int16_t));
+        size_t offset = 0;
+        while (offset < count) {
+          const size_t n = std::min(buf_cap, count - offset);
+          err = esp_audio_render_stream_write(s.handle, reinterpret_cast<uint8_t*>(buf),
+                                              n * sizeof(int16_t));
+          if (err != ESP_AUDIO_RENDER_ERR_OK) break;
+          offset += n;
+        }
+      } else if (desired_q30 == s.current_gain_q30) {
+        // Steady-state Q15 scaling: hoist gain_q15 once, no ramp atomic or float division.
+        const int32_t gain_q15 = desired_q30 >> 15;
+        size_t offset = 0;
+        while (offset < count) {
+          const size_t n = std::min(buf_cap, count - offset);
+          scale_pcm_q15(buf, samples + offset, n, gain_q15);
+          err = esp_audio_render_stream_write(s.handle, reinterpret_cast<uint8_t*>(buf),
+                                              n * sizeof(int16_t));
+          if (err != ESP_AUDIO_RENDER_ERR_OK) break;
+          offset += n;
         }
       } else {
-        const int16_t* __restrict src = samples + offset;
-        for (size_t i = 0; i < n; ++i) {
-          if (g < desired_gain) {
-            g = std::min(desired_gain, g + max_step);
-          } else if (g > desired_gain) {
-            g = std::max(desired_gain, g - max_step);
-          }
-          const int32_t v = static_cast<int32_t>(static_cast<float>(src[i]) * g);
-          scaled[i] = static_cast<int16_t>(std::clamp<int32_t>(v, -32768, 32767));
-        }
-        s.current_gain = g;
-      }
+        // Active gain ramp: fixed-point Q15.15 step, switching to steady-state once reached.
+        const uint32_t ramp = s.ramp_samples.load(std::memory_order_acquire);
+        const int32_t step_q30 =
+            (ramp > 0) ? std::max<int32_t>(
+                             1, static_cast<int32_t>(static_cast<uint32_t>(Stream::kUnityGainQ30) /
+                                                     ramp))
+                       : Stream::kUnityGainQ30;
+        const int32_t target_q15 = desired_q30 >> 15;
 
-      err = esp_audio_render_stream_write(s.handle, reinterpret_cast<uint8_t*>(scaled),
-                                          n * sizeof(int16_t));
-      if (err != ESP_AUDIO_RENDER_ERR_OK) break;
-      offset += n;
+        size_t offset = 0;
+        while (offset < count) {
+          const size_t n = std::min(buf_cap, count - offset);
+          if (s.current_gain_q30 != desired_q30) {
+            s.current_gain_q30 = scale_pcm_ramp_q15(buf, samples + offset, n, s.current_gain_q30,
+                                                    desired_q30, step_q30);
+          } else if (target_q15 == 0) {
+            std::memset(buf, 0, n * sizeof(int16_t));
+          } else {
+            scale_pcm_q15(buf, samples + offset, n, target_q15);
+          }
+          err = esp_audio_render_stream_write(s.handle, reinterpret_cast<uint8_t*>(buf),
+                                              n * sizeof(int16_t));
+          if (err != ESP_AUDIO_RENDER_ERR_OK) break;
+          offset += n;
+        }
+      }
+    };
+
+    if (s.scratch_buf) [[likely]] {
+      write_scaled(s.scratch_buf, s.scratch_capacity);
+    } else {
+      // Cold OOM fallback kept out-of-line so write_chunk() reserves zero stack buffer in
+      // the normal path.
+      run_with_stack_fallback(write_scaled);
     }
   }
 
@@ -382,3 +540,5 @@ void Mixer::stop_and_flush_all() {
 }
 
 }  // namespace halpp::audio
+
+#undef HALPP_MIXER_HOT
