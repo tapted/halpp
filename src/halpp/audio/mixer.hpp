@@ -6,6 +6,7 @@
 
 #include "espbase/esp_result.hpp"
 #include "espbase/esp_task.hpp"
+#include "espbase/heap_buffer.hpp"
 #include "halpp/config.hpp"
 
 typedef void* esp_audio_render_handle_t;
@@ -66,8 +67,7 @@ class Mixer {
     static constexpr int32_t kUnityGainQ30 = 1 << 30;
 
     esp_audio_render_stream_handle_t handle = nullptr;
-    int16_t* scratch_buf = nullptr;
-    size_t scratch_capacity = 0;  // capacity in int16_t samples
+    HeapBuffer<int16_t, 16> scratch;
     std::atomic<float> target_gain{1.0f};
     std::atomic<uint32_t> ramp_samples{0};
     int32_t current_gain_q30 = kUnityGainQ30;

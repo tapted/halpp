@@ -8,7 +8,6 @@
 #include <esp_gmf_ch_cvt.h>
 #include <esp_gmf_pool.h>
 #include <esp_gmf_rate_cvt.h>
-#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <numbers>
 
@@ -280,11 +279,7 @@ void Mixer::end() {
         esp_audio_render_stream_close(streams_[i].handle);
         streams_[i].handle = nullptr;
       }
-      if (streams_[i].scratch_buf) {
-        heap_caps_free(streams_[i].scratch_buf);
-        streams_[i].scratch_buf = nullptr;
-        streams_[i].scratch_capacity = 0;
-      }
+      streams_[i].scratch.reset();
     }
   }
 
@@ -337,14 +332,8 @@ int Mixer::acquire_stream(bool apply_master_volume, uint32_t sample_rate, uint8_
         // zero caller-stack footprint.
         const size_t scratch_samples = std::max<size_t>(
             240, (static_cast<size_t>(actual_sample_rate) / 50) * actual_channels);
-        const size_t scratch_bytes = scratch_samples * sizeof(int16_t);
-        void* buf = heap_caps_aligned_alloc(16, scratch_bytes,
-                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        if (!buf) {
-          buf = heap_caps_aligned_alloc(16, scratch_bytes, MALLOC_CAP_8BIT);
-        }
-        streams_[i].scratch_buf = static_cast<int16_t*>(buf);
-        streams_[i].scratch_capacity = buf ? scratch_samples : 0;
+        (void)streams_[i].scratch.allocate(scratch_samples, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT,
+                                           MALLOC_CAP_8BIT);
         return i;
       } else {
         ESP_LOGE(TAG, "Failed to open stream %d: %d", i, err);
@@ -361,11 +350,7 @@ void Mixer::release_stream(int stream_index) {
   if (streams_[stream_index].handle && streams_[stream_index].in_use) {
     esp_audio_render_stream_flush(streams_[stream_index].handle);
     esp_audio_render_stream_close(streams_[stream_index].handle);
-    if (streams_[stream_index].scratch_buf) {
-      heap_caps_free(streams_[stream_index].scratch_buf);
-      streams_[stream_index].scratch_buf = nullptr;
-      streams_[stream_index].scratch_capacity = 0;
-    }
+    streams_[stream_index].scratch.reset();
     streams_[stream_index].in_use = false;
     streams_[stream_index].target_gain.store(1.0f, std::memory_order_release);
     streams_[stream_index].ramp_samples.store(0, std::memory_order_release);
@@ -475,8 +460,8 @@ size_t Mixer::write_chunk(int stream_index, const int16_t* samples, size_t count
       }
     };
 
-    if (s.scratch_buf) [[likely]] {
-      write_scaled(s.scratch_buf, s.scratch_capacity);
+    if (s.scratch) [[likely]] {
+      write_scaled(s.scratch.data(), s.scratch.size());
     } else {
       // Cold OOM fallback kept out-of-line so write_chunk() reserves zero stack buffer in
       // the normal path.
