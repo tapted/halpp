@@ -285,7 +285,7 @@ size_t Mixer::write_chunk(int stream_index, const int16_t* samples, size_t count
     err = esp_audio_render_stream_write(s.handle, const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(samples)),
                                         count * sizeof(int16_t));
   } else {
-    constexpr size_t kScaleChunkSamples = 320;  // 20 ms at 16 kHz mono (640 bytes on stack)
+    constexpr size_t kScaleChunkSamples = 480;  // 960 bytes on stack (30 ms @ 16k mono, 5 ms @ 48k stereo)
     int16_t scaled[kScaleChunkSamples];
     const uint32_t ramp = s.ramp_samples.load(std::memory_order_acquire);
     const float max_step = (ramp > 0) ? (1.0f / static_cast<float>(ramp)) : 1.0f;
@@ -298,19 +298,22 @@ size_t Mixer::write_chunk(int stream_index, const int16_t* samples, size_t count
         if (g == 0.0f) {
           std::fill_n(scaled, n, int16_t{0});
         } else {
+          // Steady-state Q15 integer gain scaling avoids per-sample float conversions.
+          const int32_t gain_q15 = static_cast<int32_t>(g * 32768.0f + 0.5f);
+          const int16_t* __restrict src = samples + offset;
           for (size_t i = 0; i < n; ++i) {
-            const int32_t v = static_cast<int32_t>(static_cast<float>(samples[offset + i]) * g);
-            scaled[i] = static_cast<int16_t>(std::clamp<int32_t>(v, -32768, 32767));
+            scaled[i] = static_cast<int16_t>((static_cast<int32_t>(src[i]) * gain_q15) >> 15);
           }
         }
       } else {
+        const int16_t* __restrict src = samples + offset;
         for (size_t i = 0; i < n; ++i) {
           if (g < desired_gain) {
             g = std::min(desired_gain, g + max_step);
           } else if (g > desired_gain) {
             g = std::max(desired_gain, g - max_step);
           }
-          const int32_t v = static_cast<int32_t>(static_cast<float>(samples[offset + i]) * g);
+          const int32_t v = static_cast<int32_t>(static_cast<float>(src[i]) * g);
           scaled[i] = static_cast<int16_t>(std::clamp<int32_t>(v, -32768, 32767));
         }
         s.current_gain = g;
