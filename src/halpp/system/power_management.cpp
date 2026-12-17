@@ -30,7 +30,6 @@ static EspTimer hibernate_timer;
 static uint32_t current_timeout_ms{20000};
 static uint8_t saved_backlight{100};
 
-static bool panel_off{false};
 #if __has_include(<esp_wifi.h>)
 static bool radio_sleeping{false};
 #endif
@@ -94,6 +93,7 @@ static void on_sleep_timeout() {
     if (pm_config.on_sleep_state_changed) {
       pm_config.on_sleep_state_changed(true);
     }
+    detail::set_display_power_state(DisplayPowerState::FadingOut);
 
     if (pm_config.display_off_delay_ms > 0) {
       // Wait for fade-out to complete before cutting backlight power
@@ -103,10 +103,12 @@ static void on_sleep_timeout() {
 }
 
 static void on_screen_poweroff_timeout() {
-  if (is_locked(PowerLock::PreventScreenOff)) {
-    return;  // Abort hardware shutdown, leave panel on
+  if (!screen_sleeping || display_power_state() == DisplayPowerState::Off ||
+      is_locked(PowerLock::PreventScreenOff)) {
+    return;  // Woke up mid-fade, already off, or hardware shutdown locked; leave panel on
   }
   Display::instance().set_backlight(BacklightState::Off, 0);
+  detail::set_display_power_state(DisplayPowerState::Off);
 }
 
 static void on_radio_timeout() {
@@ -142,6 +144,8 @@ static void on_hibernate_timeout() {
 
 void init_power_management(const PowerManagementConfig& config) {
   pm_config = config;
+  screen_sleeping = false;
+  detail::set_display_power_state(DisplayPowerState::Awake, /*notify=*/false);
 
   // Bind the callbacks directly to the timers without allocations
   sleep_timer.create<&on_sleep_timeout>("sleep_tmr");
@@ -175,10 +179,6 @@ bool wake_up_screen(int8_t level) {
     // Abort the hardware shutdown if we caught it mid-fade
     screen_poweroff_timer.stop();
 
-    if (panel_off) {
-      panel_off = false;
-    }
-
     // Fade the backlight back to its previous brightness
     uint8_t target_backlight = (level >= 0) ? static_cast<uint8_t>(level) : saved_backlight;
     Display::instance().set_backlight(BacklightState::On, target_backlight,
@@ -187,6 +187,7 @@ bool wake_up_screen(int8_t level) {
     if (pm_config.on_sleep_state_changed) {
       pm_config.on_sleep_state_changed(false);
     }
+    detail::set_display_power_state(DisplayPowerState::Awake);
 
     if (pm_config.disable_touch_on_sleep && set_touch_enabled_callback) {
       set_touch_enabled_callback(true);
@@ -224,6 +225,15 @@ void fade_screen_now() {
   if (!screen_sleeping) {
     on_sleep_timeout();
   }
+}
+
+void power_off_screen_now() {
+  screen_poweroff_timer.stop();
+  if (!screen_sleeping) {
+    on_sleep_timeout();
+    screen_poweroff_timer.stop();
+  }
+  on_screen_poweroff_timeout();
 }
 
 ScopedPowerDisable::ScopedPowerDisable(PowerLock flags) : flags_(flags) {

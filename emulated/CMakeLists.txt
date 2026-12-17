@@ -1,6 +1,7 @@
 add_library(halpp_emulated STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/halpp/display/display.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/halpp/system/power_management.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/halpp/system/power_state_observer.cpp"
 )
 
 # Emulated headers take precedence over hardware headers in ../src

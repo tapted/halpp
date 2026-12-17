@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include "halpp/system/power_state_observer.hpp"
+
 namespace halpp {
 
 struct PowerManagementConfig {
@@ -26,6 +28,7 @@ bool wake_up_screen(int8_t level = -1);  // Returns true if we woke the screen u
 void power_save_set_timeout(uint32_t timeout_ms);
 void power_save_reset_timeout();
 void fade_screen_now();
+void power_off_screen_now();
 
 enum class PowerLock : uint8_t {
   None = 0,
