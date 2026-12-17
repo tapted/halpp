@@ -112,6 +112,10 @@ EspResult<std::string> WifiSta::perform_background_init() {
   // 4. Configure Credentials
   wifi_config_t wifi_config = {};
   wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+  // Scan all channels and pick the strongest BSSID so multi-AP/mesh networks don't latch onto a
+  // distant AP that happens to beacon first on channel 1.
+  wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+  wifi_config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
 
   if (config_.ssid && config_.password) {
     // Explicit config passed.
@@ -203,7 +207,10 @@ void WifiSta::event_trampoline(void* arg, esp_event_base_t event_base, int32_t e
   } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_DPP_CFG_RECVD) {
     ESP_LOGI(TAG, "DPP Configuration received from Android!");
     auto* cfg_received = static_cast<wifi_event_dpp_config_received_t*>(event_data);
-    esp_wifi_set_config(WIFI_IF_STA, &cfg_received->wifi_cfg);
+    wifi_config_t dpp_cfg = cfg_received->wifi_cfg;
+    dpp_cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    dpp_cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    esp_wifi_set_config(WIFI_IF_STA, &dpp_cfg);
     esp_wifi_connect();
 
   } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_DPP_FAILED) {
