@@ -16,6 +16,7 @@ struct Defaults {
     static constexpr bool IS_BIDIRECTIONAL_SWITCH = false;
     static constexpr bool ACTIVE_LOW = true;
     static constexpr uint32_t DEBOUNCE_US = 5000;
+    static constexpr uint32_t REVERSE_LOCKOUT_US = 20000;
   };
 
   struct Audio {

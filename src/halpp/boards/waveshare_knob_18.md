@@ -149,7 +149,7 @@ using config = boards::WaveshareKnob18Aux;
 ## 5. Planned `halpp` Modules & Useful Datasheets
 
 ### Future `halpp` Modules for This Board
-1. ~~**`halpp::gpio::BidiSwitchKnob`:**~~ *(Implemented in [`halpp/gpio/bidi_switch_knob.hpp`](../gpio/bidi_switch_knob.hpp))* — Interrupt-driven wrapper for bidirectional pulse switches (`SSCM110100`) built on `GpioIsr` + microsecond `esp_timer_get_time()` edge debouncing with zero idle polling (tickless light-sleep compatible), coalesced `MainLoop` callbacks, and `DefaultInstance` support.
+1. ~~**`halpp::gpio::BidiSwitchKnob`:**~~ *(Implemented in [`halpp/gpio/bidi_switch_knob.hpp`](../gpio/bidi_switch_knob.hpp))* — Interrupt-driven wrapper for bidirectional pulse switches (`SSCM110100`) built on `GpioIsr` any-edge interrupts + per-channel one-shot `esp_timer` confirmation armed directly from the ISR (`DEBOUNCE_US`), an opposite-contact snap-back lockout (`REVERSE_LOCKOUT_US`), zero idle polling, coalesced `MainLoop` callbacks, and `DefaultInstance` support.
 2. **`halpp::haptics::Drv2605`:** Zero-allocation I2C driver on `halpp::I2CDevice` + `DefaultInstance<Drv2605>` supporting LRA/ERM mode, Library 6 presets, auto-calibration, and I2C standby.
 3. ~~**PDM RX & Generic I2S Audio in `halpp::audio`:**~~ *(Implemented in [`halpp/audio/i2s_master.cpp`](../audio/i2s_master.cpp), [`generic_speaker.hpp`](../audio/generic_speaker.hpp), [`generic_microphone.hpp`](../audio/generic_microphone.hpp))* — Independent PDM RX on `I2S_NUM_0` for `MSM261D4030H1CPM` and generic I2S TX for `PCM5100A`.
 4. **`halpp::SdCard`:** Shared 1-wire / 4-bit SDMMC + SDSPI driver (this board has clean 4-bit SDMMC with external 10 kΩ pull-ups).

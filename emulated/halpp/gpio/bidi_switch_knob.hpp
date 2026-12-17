@@ -19,6 +19,7 @@ class BidiSwitchKnob : public DefaultInstance<BidiSwitchKnob> {
   struct Config {
     bool active_low = halpp::config::Knob::ACTIVE_LOW;
     uint32_t debounce_us = halpp::config::Knob::DEBOUNCE_US;
+    uint32_t reverse_lockout_us = halpp::config::Knob::REVERSE_LOCKOUT_US;
     Callback on_rotate = nullptr;
     void* ctx = nullptr;
   };

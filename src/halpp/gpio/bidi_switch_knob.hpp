@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -23,11 +24,17 @@ namespace halpp::gpio {
  * Unlike quadrature (Gray-code) encoders, a bidirectional pulse switch has two independent
  * momentary contacts: rotating clockwise pulses PIN_A and rotating counter-clockwise pulses PIN_B.
  *
- * Debouncing uses GPIO interrupts (`GPIO_INTR_ANYEDGE`) plus a one-shot `esp_timer` that
- * confirms a contact stayed continuously active for `debounce_us` (default 5 ms) before counting,
- * rejecting both make/break chatter and snap-back lever overshoot on the opposite contact with
- * ~5 ms latency and zero idle polling (tickless light-sleep compatible). Callbacks are coalesced
- * and dispatched on `MainLoop` in task context (never in ISR).
+ * Per channel:
+ *  - A `GPIO_INTR_ANYEDGE` ISR tracks the contact level. An inactive->active edge (re)starts a
+ *    one-shot `esp_timer` for `debounce_us` directly from the ISR; an active->inactive edge
+ *    cancels it, so make/break chatter keeps restarting the confirmation window.
+ *  - When the timer fires and the contact is still active, the detent is counted (latency is
+ *    `debounce_us` after the last make edge). If the timer task is late and the contact has
+ *    already released after being held >= `debounce_us`, the release edge counts it instead.
+ *  - Snap-back guard: a pulse on one contact that begins within `reverse_lockout_us` of a counted
+ *    detent releasing on the opposite contact (or while it is still held) is rejected.
+ *
+ * Zero idle polling. Callbacks are coalesced and dispatched on `config.loop` in task context.
  */
 class BidiSwitchKnob : public DefaultInstance<BidiSwitchKnob> {
  public:
@@ -40,10 +47,13 @@ class BidiSwitchKnob : public DefaultInstance<BidiSwitchKnob> {
     gpio_num_t pin_b = halpp::config::Knob::PIN_B;  // CCW / left pulse (-1)
     bool active_low = halpp::config::Knob::ACTIVE_LOW;
     gpio_pull_mode_t pull_mode = halpp::config::Knob::PULL_MODE;
-    uint32_t debounce_us = halpp::config::Knob::DEBOUNCE_US;  // 5 ms (SSCM110100 <= 5 ms chatter)
+    uint32_t debounce_us = halpp::config::Knob::DEBOUNCE_US;
+    uint32_t reverse_lockout_us = halpp::config::Knob::REVERSE_LOCKOUT_US;  // 0 disables
     Callback on_rotate = nullptr;
     void* ctx = nullptr;
-    MainLoopBase* loop = &main_loop;  // Set to nullptr to disable async dispatch (use take_delta)
+    // Loop used for callback dispatch. nullptr disables callbacks entirely (poll take_delta()
+    // instead); debouncing is unaffected.
+    MainLoopBase* loop = &main_loop;
   };
 
   constexpr BidiSwitchKnob() = default;
@@ -52,6 +62,8 @@ class BidiSwitchKnob : public DefaultInstance<BidiSwitchKnob> {
         on_rotate_(config.on_rotate),
         ctx_(config.ctx),
         has_callback_(config.on_rotate != nullptr) {}
+  // Note: must not be destroyed while a dispatch is still queued on `config.loop` (the default
+  // instance lives for the program lifetime).
   ~BidiSwitchKnob();
 
   BidiSwitchKnob(const BidiSwitchKnob&) = delete;
@@ -70,7 +82,7 @@ class BidiSwitchKnob : public DefaultInstance<BidiSwitchKnob> {
   void reset_count(int32_t value = 0) { count_.store(value, std::memory_order_relaxed); }
 
   // Atomically reads and clears the accumulated detent delta since the last call (or callback).
-  // Useful for polling from LVGL indev callbacks when no async callback is registered.
+  // Use for polling (e.g. from an LVGL indev read callback) when no callback is registered.
   int32_t take_delta() { return pending_delta_.exchange(0, std::memory_order_acq_rel); }
 
   // Replaces (or clears with nullptr) the rotation callback at runtime without reinitializing
@@ -81,19 +93,28 @@ class BidiSwitchKnob : public DefaultInstance<BidiSwitchKnob> {
   const Config& config() const { return config_; }
 
  private:
-  struct ChannelState {
+  struct Channel {
     gpio_num_t pin = GPIO_NUM_NC;
+    int32_t step = 0;
+    esp_timer_handle_t timer = nullptr;
     int64_t active_since_us = 0;
-    bool is_active = false;
-    bool counted = false;
+    // Release time of the last *counted* detent (for the opposite channel's lockout).
+    int64_t counted_release_us = std::numeric_limits<int64_t>::min() / 2;
+    bool active = false;    // Last level observed by the ISR.
+    bool resolved = false;  // Current activation already accepted or rejected.
+    bool counted = false;   // Current activation was accepted.
   };
 
   static void on_isr_a(void* arg);
   static void on_isr_b(void* arg);
-  void handle_edge(ChannelState& ch, int32_t step);
-  static void on_confirm_timer(void* arg);
-  void check_and_arm_confirm_timer();
+  static void on_timer_a(void* arg);
+  static void on_timer_b(void* arg);
   static void dispatch_callback(void* arg);
+
+  void handle_edge(Channel& ch, const Channel& other);
+  void confirm(Channel& ch, const Channel& other);
+  bool resolve_locked(Channel& ch, const Channel& other);
+  void publish(int32_t step);
 
   const Config config_{};
   Callback on_rotate_ = nullptr;
@@ -101,14 +122,12 @@ class BidiSwitchKnob : public DefaultInstance<BidiSwitchKnob> {
   std::atomic<bool> has_callback_{false};
 
   portMUX_TYPE state_mux_ = portMUX_INITIALIZER_UNLOCKED;
-  ChannelState ch_a_{};
-  ChannelState ch_b_{};
-  esp_timer_handle_t confirm_timer_ = nullptr;
+  Channel ch_a_{};
+  Channel ch_b_{};
 
   std::atomic<int32_t> count_{0};
   std::atomic<int32_t> pending_delta_{0};
   std::atomic<bool> dispatch_pending_{false};
-  std::atomic<bool> timer_arm_pending_{false};
 
   // Declared last so ISR handlers are always detached before state is torn down.
   std::optional<GpioIsr> isr_a_;

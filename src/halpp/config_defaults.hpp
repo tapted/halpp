@@ -164,6 +164,9 @@ struct SharedDefaults {
     static constexpr bool ACTIVE_LOW = true;
     static constexpr gpio_pull_mode_t PULL_MODE = GPIO_FLOATING;
     static constexpr uint32_t DEBOUNCE_US = 5000;  // 5 ms (Alps SSCM110100 chatter <= 5 ms)
+    // Ignore opposite-contact pulses beginning within this window after a counted detent released
+    // (rejects detent-spring snap-back ghosts; a human direction reversal takes far longer).
+    static constexpr uint32_t REVERSE_LOCKOUT_US = 20000;
   };
   struct SdCard {
     static constexpr gpio_num_t PIN_SERIAL_CLOCK = GPIO_NUM_NC;  // SD Clock
