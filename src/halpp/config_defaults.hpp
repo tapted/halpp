@@ -157,6 +157,14 @@ struct SharedDefaults {
   struct IndicatorLed {
     static constexpr gpio_num_t PIN_RGB = GPIO_NUM_NC;  // RGB output for indicator LED
   };
+  struct Knob {
+    static constexpr gpio_num_t PIN_A = GPIO_NUM_NC;  // CW / right pulse (bidirectional switch)
+    static constexpr gpio_num_t PIN_B = GPIO_NUM_NC;  // CCW / left pulse (bidirectional switch)
+    static constexpr bool IS_BIDIRECTIONAL_SWITCH = false;
+    static constexpr bool ACTIVE_LOW = true;
+    static constexpr gpio_pull_mode_t PULL_MODE = GPIO_FLOATING;
+    static constexpr uint32_t DEBOUNCE_US = 5000;  // 5 ms (Alps SSCM110100 chatter <= 5 ms)
+  };
   struct SdCard {
     static constexpr gpio_num_t PIN_SERIAL_CLOCK = GPIO_NUM_NC;  // SD Clock
     static constexpr gpio_num_t PIN_MISO = GPIO_NUM_NC;  // SD Serial Data (Master In Slave Out) D0

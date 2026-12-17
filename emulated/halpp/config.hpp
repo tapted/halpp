@@ -12,6 +12,12 @@ struct Defaults {
     static constexpr uint8_t BACKLIGHT_MAX = 100;
   };
 
+  struct Knob {
+    static constexpr bool IS_BIDIRECTIONAL_SWITCH = false;
+    static constexpr bool ACTIVE_LOW = true;
+    static constexpr uint32_t DEBOUNCE_US = 5000;
+  };
+
   struct Audio {
     static constexpr uint8_t DEFAULT_VOLUME = 70;
     static constexpr uint32_t SAMPLE_RATE = 16000;

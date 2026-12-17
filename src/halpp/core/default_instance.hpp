@@ -38,6 +38,9 @@ class DefaultInstance {
     return emplace_default_instance(lock).init();
   }
 
+  // Returns whether init_default() has emplaced the singleton instance.
+  static bool has_default_instance() { return default_optional().has_value(); }
+
   // The instance (unguarded) - caller must ensure it is initialized before use.
   static T& default_instance() {
     auto& opt = default_optional();

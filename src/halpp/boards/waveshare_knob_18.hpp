@@ -146,10 +146,9 @@ struct WaveshareKnob18 : detail::Defaults {
   // active-low momentary contacts (external 10K pull-ups R59, R60):
   //   - CW / right rotation pulses PIN_A (EC1_A, GPIO 8) LOW
   //   - CCW / left rotation pulses PIN_B (EC1_B, GPIO 7) LOW
-  // TODO(halpp): Add an interrupt-driven halpp::gpio::BidiSwitchKnob module
-  // (avoiding the demo's 3ms polling esp_timer so light sleep still works).
+  // Use halpp::gpio::BidiSwitchKnob (interrupt-driven, zero idle polling).
   // ==========================================================================
-  struct Knob {
+  struct Knob : detail::Defaults::Knob {
     static constexpr gpio_num_t PIN_A = GPIO_NUM_8;  // EC1_A (CW / right pulse, active-low)
     static constexpr gpio_num_t PIN_B = GPIO_NUM_7;  // EC1_B (CCW / left pulse, active-low)
     static constexpr bool IS_BIDIRECTIONAL_SWITCH = true;

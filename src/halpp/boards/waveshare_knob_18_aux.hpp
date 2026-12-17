@@ -54,7 +54,7 @@ struct WaveshareKnob18Aux : detail::Defaults {
   // Mechanically coupled to the same knob as SW2 (S3), giving both MCUs
   // independent CW/CCW pulses (external 10K pull-ups R55, R56).
   // ==========================================================================
-  struct Knob {
+  struct Knob : detail::Defaults::Knob {
     static constexpr gpio_num_t PIN_A = GPIO_NUM_19;  // EC2_A (active-low pulse)
     static constexpr gpio_num_t PIN_B = GPIO_NUM_22;  // EC2_B (active-low pulse)
     static constexpr bool IS_BIDIRECTIONAL_SWITCH = true;
