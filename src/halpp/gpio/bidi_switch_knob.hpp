@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
 #include <hal/gpio_types.h>
 #include <soc/gpio_num.h>
 
@@ -21,9 +23,11 @@ namespace halpp::gpio {
  * Unlike quadrature (Gray-code) encoders, a bidirectional pulse switch has two independent
  * momentary contacts: rotating clockwise pulses PIN_A and rotating counter-clockwise pulses PIN_B.
  *
- * Debouncing uses microsecond ISR timestamps (`esp_timer_get_time()`) on both edges to reject
- * make and break contact bounce without any periodic polling timer, keeping tickless light sleep
- * intact. Callbacks are coalesced and dispatched on `MainLoop` in task context (never in ISR).
+ * Debouncing uses GPIO interrupts (`GPIO_INTR_ANYEDGE`) plus a one-shot `esp_timer` that
+ * confirms a contact stayed continuously active for `debounce_us` (default 5 ms) before counting,
+ * rejecting both make/break chatter and snap-back lever overshoot on the opposite contact with
+ * ~5 ms latency and zero idle polling (tickless light-sleep compatible). Callbacks are coalesced
+ * and dispatched on `MainLoop` in task context (never in ISR).
  */
 class BidiSwitchKnob : public DefaultInstance<BidiSwitchKnob> {
  public:
@@ -79,13 +83,16 @@ class BidiSwitchKnob : public DefaultInstance<BidiSwitchKnob> {
  private:
   struct ChannelState {
     gpio_num_t pin = GPIO_NUM_NC;
-    int64_t last_press_us = 0;
-    int64_t last_release_us = 0;
+    int64_t active_since_us = 0;
+    bool is_active = false;
+    bool counted = false;
   };
 
   static void on_isr_a(void* arg);
   static void on_isr_b(void* arg);
   void handle_edge(ChannelState& ch, int32_t step);
+  static void on_confirm_timer(void* arg);
+  void check_and_arm_confirm_timer();
   static void dispatch_callback(void* arg);
 
   const Config config_{};
@@ -93,12 +100,15 @@ class BidiSwitchKnob : public DefaultInstance<BidiSwitchKnob> {
   void* ctx_ = nullptr;
   std::atomic<bool> has_callback_{false};
 
+  portMUX_TYPE state_mux_ = portMUX_INITIALIZER_UNLOCKED;
   ChannelState ch_a_{};
   ChannelState ch_b_{};
+  esp_timer_handle_t confirm_timer_ = nullptr;
 
   std::atomic<int32_t> count_{0};
   std::atomic<int32_t> pending_delta_{0};
   std::atomic<bool> dispatch_pending_{false};
+  std::atomic<bool> timer_arm_pending_{false};
 
   // Declared last so ISR handlers are always detached before state is torn down.
   std::optional<GpioIsr> isr_a_;
