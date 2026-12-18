@@ -268,7 +268,8 @@ EspResult<> Es8311::reset() {
 }
 
 EspResult<> Es8311::powerdown() {
-  if (!i2c_dev_) return ESP_ERR_INVALID_STATE;
+  // Treat uninitialized in powerdown as OK.
+  if (!i2c_dev_) return ESP_OK;
 
   // 1. Mute DAC and drop digital volume to minimum (-95.5 dB)
   if (EspError err = set_voice_mute(true)) return err;

@@ -171,7 +171,8 @@ EspResult<> Es7210::reset() {
 }
 
 EspResult<> Es7210::powerdown() {
-  if (!i2c_dev_) return ESP_ERR_INVALID_STATE;
+  // Treat uninitialized in powerdown as OK.
+  if (!i2c_dev_) return ESP_OK;
 
   // 1. Mute digital outputs and drop digital ADC gain to minimum (-95.5 dB)
   if (EspError err = set_mic_mute(true)) return err;
