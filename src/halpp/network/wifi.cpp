@@ -1,5 +1,6 @@
 #include "halpp/network/wifi.hpp"
 
+#include <algorithm>
 #include <esp_dpp.h>
 #include <esp_event.h>
 #include <esp_wifi.h>
@@ -186,11 +187,55 @@ EspResult<> WifiSta::reconnect() {
   return esp_wifi_connect();
 }
 
+EspResult<> WifiSta::set_max_tx_power_dbm(int8_t dbm) {
+  if (!initialized_) return ESP_ERR_INVALID_STATE;
+  const int8_t clamped_dbm = std::clamp<int8_t>(dbm, 2, 20);
+  return esp_wifi_set_max_tx_power(static_cast<int8_t>(clamped_dbm * 4));
+}
+
+EspResult<int8_t> WifiSta::get_rssi() const {
+  if (!initialized_) return ESP_ERR_INVALID_STATE;
+  int rssi = 0;
+  if (esp_err_t err = esp_wifi_sta_get_rssi(&rssi); err != ESP_OK) {
+    return err;
+  }
+  return static_cast<int8_t>(std::clamp(rssi, -127, 0));
+}
+
+void WifiSta::update_adaptive_tx_power() {
+  if (!initialized_ || !config_.adaptive_tx_power) return;
+
+  const int8_t ceiling =
+      config_.max_tx_power_dbm > 0 ? std::clamp<int8_t>(config_.max_tx_power_dbm, 2, 20) : 20;
+  auto rssi = get_rssi();
+  if (!rssi) return;
+
+  int8_t target_dbm = ceiling;
+  int32_t low_thresh = 0;
+  if (*rssi >= -55) {
+    target_dbm = std::min<int8_t>(ceiling, 12);
+    low_thresh = -65;
+  } else if (*rssi >= -68) {
+    target_dbm = std::min<int8_t>(ceiling, 15);
+    low_thresh = -72;
+  }
+
+  set_max_tx_power_dbm(target_dbm).log_error(TAG, "Failed to set adaptive TX power");
+  if (target_dbm < ceiling) {
+    esp_wifi_set_rssi_threshold(low_thresh);
+  }
+  ESP_LOGI(TAG, "Adaptive TX power: RSSI=%d dBm -> %d dBm", *rssi, target_dbm);
+}
+
 void WifiSta::event_trampoline(void* arg, esp_event_base_t event_base, int32_t event_id,
                                void* event_data) {
   WifiSta* instance = static_cast<WifiSta*>(arg);
 
   if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+    if (instance->config_.max_tx_power_dbm > 0) {
+      const int8_t clamped = std::clamp<int8_t>(instance->config_.max_tx_power_dbm, 2, 20);
+      esp_wifi_set_max_tx_power(static_cast<int8_t>(clamped * 4));
+    }
     if (instance->is_provisioning()) {
       ESP_LOGI(TAG, "Driver started. Beginning DPP listening phase.");
       esp_supp_dpp_start_listen();
@@ -219,9 +264,26 @@ void WifiSta::event_trampoline(void* arg, esp_event_base_t event_base, int32_t e
              dpp_failed->failure_reason, esp_err_to_name(dpp_failed->failure_reason));
     esp_supp_dpp_start_listen();
 
+  } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_BSS_RSSI_LOW && event_data) {
+    if (instance->config_.adaptive_tx_power) {
+      auto* rssi_evt = static_cast<wifi_event_bss_rssi_low_t*>(event_data);
+      const int8_t ceiling = instance->config_.max_tx_power_dbm > 0
+                                 ? std::clamp<int8_t>(instance->config_.max_tx_power_dbm, 2, 20)
+                                 : 20;
+      ESP_LOGI(TAG, "RSSI dropped to %ld dBm; restoring TX power to %d dBm",
+               static_cast<long>(rssi_evt->rssi), ceiling);
+      esp_wifi_set_max_tx_power(static_cast<int8_t>(ceiling * 4));
+    }
+
   } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
     ESP_LOGW(TAG, "Disconnected from AP.");
 
+    if (instance->config_.adaptive_tx_power) {
+      const int8_t ceiling = instance->config_.max_tx_power_dbm > 0
+                                 ? std::clamp<int8_t>(instance->config_.max_tx_power_dbm, 2, 20)
+                                 : 20;
+      esp_wifi_set_max_tx_power(static_cast<int8_t>(ceiling * 4));
+    }
     if (instance->config_.on_disconnected) {
       instance->config_.on_disconnected(instance->config_.ctx);
     }
@@ -232,6 +294,10 @@ void WifiSta::event_trampoline(void* arg, esp_event_base_t event_base, int32_t e
   } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
     ip_event_got_ip_t* event = static_cast<ip_event_got_ip_t*>(event_data);
     ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+
+    if (instance->config_.adaptive_tx_power) {
+      instance->update_adaptive_tx_power();
+    }
 
     if (instance->config_.on_got_ip) {
       instance->config_.on_got_ip(event->ip_info, instance->config_.ctx);

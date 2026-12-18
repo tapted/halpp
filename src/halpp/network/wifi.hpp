@@ -16,6 +16,11 @@ struct WifiConfig {
   bool auto_reconnect = true;
   // If true, will not use any previously stored credentials
   bool ignore_stored_credentials = false;
+  // Max Wi-Fi TX power in dBm (0 = leave ESP-IDF default ~20 dBm; clamped to 2..20 dBm).
+  int8_t max_tx_power_dbm = 0;
+  // When true, steps TX power down after connecting if AP RSSI is strong, and automatically
+  // restores ceiling power on WIFI_EVENT_STA_BSS_RSSI_LOW or disconnect.
+  bool adaptive_tx_power = false;
 
   // Decoupled Event Callbacks
   void (*on_ready)(EspResult<std::string> qrcode, void* ctx) = nullptr;
@@ -40,6 +45,9 @@ class WifiSta {
 
   EspResult<> disconnect();
   EspResult<> reconnect();  // Manual trigger if auto_reconnect is false
+  EspResult<> set_max_tx_power_dbm(int8_t dbm);
+  EspResult<int8_t> get_rssi() const;
+  void update_adaptive_tx_power();
 
   bool is_provisioning() const { return provisioning_; }
 
