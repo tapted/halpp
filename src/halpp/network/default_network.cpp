@@ -22,7 +22,7 @@ static constexpr const char* kDefaultWifiPass = nullptr;
 
 static constexpr char TAG[] = "DefaultNetwork";
 
-halpp::NtpClient::SyncCallback DefaultNetwork::time_sync_callback = nullptr;
+DefaultNetwork::TimeSyncCallback DefaultNetwork::time_sync_callback = nullptr;
 
 EspResult<void> DefaultNetwork::start() {
   // Configure standard C timezone rules
@@ -35,7 +35,10 @@ EspResult<void> DefaultNetwork::start() {
   }
 
   // Initialize NTP in a dormant state
-  if (EspError err = ntp_.init("pool.ntp.org", &DefaultNetwork::on_time_synced)) {
+  if (EspError err = ntp_.init({
+          .server = "pool.ntp.org",
+          .on_sync = &DefaultNetwork::on_time_synced,
+      })) {
     err.log(TAG, "Failed to initialize SNTP");
     /* continue */
   }
@@ -80,8 +83,9 @@ void DefaultNetwork::on_qrcode_ready(EspResult<std::string> qrcode, void* ctx) {
 }
 
 // static
-void DefaultNetwork::on_time_synced(struct timeval* tv) {
-  // This executes instantly when the NTP response arrives.
+void DefaultNetwork::on_time_synced(struct timeval* tv, void* /*ctx*/) {
+  if (!tv) return;
+  // This executes on main_loop after the NTP response arrives.
   // The system clock (gettimeofday) has ALREADY been updated when this fires.
 
   time_t now;

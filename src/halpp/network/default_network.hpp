@@ -6,7 +6,8 @@
 
 class DefaultNetwork {
  public:
-  static halpp::NtpClient::SyncCallback time_sync_callback;
+  using TimeSyncCallback = void (*)(struct timeval* tv);
+  static TimeSyncCallback time_sync_callback;
 
   constexpr DefaultNetwork() = default;
   EspResult<void> start();
@@ -28,5 +29,5 @@ class DefaultNetwork {
     instance->network_ready(ip_info);
   }
   static void on_network_lost(void* ctx) { static_cast<DefaultNetwork*>(ctx)->network_lost(); }
-  static void on_time_synced(struct timeval* tv);
+  static void on_time_synced(struct timeval* tv, void* ctx);
 };
