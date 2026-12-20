@@ -387,20 +387,23 @@ EspResult<> Display::set_display_state(bool on) {
 
 EspResult<> Display::set_idle_mode(bool idle) {
   if (!config_.io_handle) return ESP_ERR_INVALID_STATE;
-  if constexpr (!std::is_same_v<std::decay_t<decltype(config::Display::SET_IDLE_MODE_FUNC)>,
-                                std::nullptr_t>) {
-    return config::Display::SET_IDLE_MODE_FUNC(config_.io_handle, idle);
-  }
-  return ESP_ERR_NOT_SUPPORTED;
+  return [](auto fn, esp_lcd_panel_io_handle_t io, bool val) -> EspResult<> {
+    if constexpr (!std::is_same_v<std::decay_t<decltype(fn)>, std::nullptr_t>) {
+      return fn(io, val);
+    }
+    return ESP_ERR_NOT_SUPPORTED;
+  }(config::Display::SET_IDLE_MODE_FUNC, config_.io_handle, idle);
 }
 
 EspResult<> Display::set_sleep(bool sleep) {
   if (!panel_handle_) return ESP_ERR_INVALID_STATE;
-  if constexpr (!std::is_same_v<std::decay_t<decltype(config::Display::SET_SLEEP_FUNC)>,
-                                std::nullptr_t>) {
-    return config::Display::SET_SLEEP_FUNC(config_.io_handle, sleep);
-  }
-  return esp_lcd_panel_disp_sleep(panel_handle_, sleep);
+  return [](auto fn, esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel,
+            bool val) -> EspResult<> {
+    if constexpr (!std::is_same_v<std::decay_t<decltype(fn)>, std::nullptr_t>) {
+      return fn(io, val);
+    }
+    return esp_lcd_panel_disp_sleep(panel, val);
+  }(config::Display::SET_SLEEP_FUNC, config_.io_handle, panel_handle_, sleep);
 }
 
 EspResult<> Display::invert(bool inverted) {
