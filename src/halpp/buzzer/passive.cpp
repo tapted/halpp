@@ -13,7 +13,7 @@
 
 namespace halpp {
 
-static const char* TAG = "halpp::Passive";
+static constexpr char TAG[] = "halpp::Passive";
 
 Passive::~Passive() {
 }
