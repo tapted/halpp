@@ -129,6 +129,11 @@ class Drv2605 : public DefaultInstance<Drv2605> {
   bool is_initialized() const { return initialized_; }
 
   EspResult<> play(Effect effect) { return play_id(static_cast<uint8_t>(effect)); }
+  static void try_play(Effect effect) {
+    if (has_default_instance()) {
+      (void)default_instance().play(effect);
+    }
+  }
   EspResult<> play_id(uint8_t waveform_id) {
     if (!initialized_) return ESP_ERR_INVALID_STATE;
     standby_ = false;

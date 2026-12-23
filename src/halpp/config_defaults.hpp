@@ -169,6 +169,7 @@ struct SharedDefaults {
     static constexpr uint32_t REVERSE_LOCKOUT_US = 20000;
   };
   struct Haptics {
+    static constexpr bool PRESENT = false;
     static constexpr uint8_t I2C_ADDRESS = 0x5A;  // TI DRV2605 / DRV2605L (fixed 7-bit address)
     static constexpr uint32_t I2C_FREQ_HZ = 400000;
     static constexpr gpio_num_t PIN_ENABLE = GPIO_NUM_NC;  // Optional EN pin (NC if wired to 3V3)

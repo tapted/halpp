@@ -137,6 +137,13 @@ class Drv2605 : public DefaultInstance<Drv2605> {
   EspResult<> play(Effect effect) { return play_id(static_cast<uint8_t>(effect)); }
   EspResult<> play_id(uint8_t waveform_id);
 
+  // Best-effort helper: plays `effect` on the default instance if initialized, no-op otherwise.
+  static void try_play(Effect effect) {
+    if (has_default_instance()) {
+      (void)default_instance().play(effect);
+    }
+  }
+
   // Plays up to 8 waveform / wait_10ms() slots and triggers GO.
   EspResult<> play_sequence(std::span<const uint8_t> slots);
 

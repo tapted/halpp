@@ -165,7 +165,7 @@ struct config : detail::Defaults {
   * `/core/` — `DefaultInstance<T>` CRTP singleton helper.
   * `/exio/` — `esp_io_expander` I2C port expander wrapper.
   * `/gpio/` — ISR-driven debounced GPIO inputs and `BidiSwitchKnob` rotary switch.
-  * `/haptics/` — TI DRV2605 / DRV2605L ERM/LRA haptic motor driver.
+  * `/haptics/` — TI DRV2605 / DRV2605L haptic driver and `KnobBinding` rotary-haptics helper.
   * `/i2c/` — Safe RAII wrappers for the I2C Master bus and devices.
   * `/ledc/` & `/led_strip/` — RAII LEDC timer/channel and RMT LED strip drivers.
   * `/network/` — Wi-Fi, ESP-NOW, NetStack, and NTP client wrappers.

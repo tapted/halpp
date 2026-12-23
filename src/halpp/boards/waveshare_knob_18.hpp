@@ -164,6 +164,7 @@ struct WaveshareKnob18 : detail::Defaults {
   //     FEEDBACK_CONTROL bit 7 (N_ERM_LRA = 1) and Library 6 (LRA) automatically.
   // ==========================================================================
   struct Haptics : detail::Defaults::Haptics {
+    static constexpr bool PRESENT = true;
     static constexpr uint8_t I2C_ADDRESS = I2CConfig::ADDR_HAPTIC;  // 0x5A
     static constexpr bool IS_LRA = true;
   };
