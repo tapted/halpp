@@ -164,7 +164,8 @@ struct config : detail::Defaults {
   * `/buzzer/` — Tickless LEDC passive buzzer & melody player (see [Buzzer Guide](src/halpp/buzzer/README.md)).
   * `/core/` — `DefaultInstance<T>` CRTP singleton helper.
   * `/exio/` — `esp_io_expander` I2C port expander wrapper.
-  * `/gpio/` — ISR + timer-debounced GPIO inputs.
+  * `/gpio/` — ISR-driven debounced GPIO inputs and `BidiSwitchKnob` rotary switch.
+  * `/haptics/` — TI DRV2605 / DRV2605L ERM/LRA haptic motor driver.
   * `/i2c/` — Safe RAII wrappers for the I2C Master bus and devices.
   * `/ledc/` & `/led_strip/` — RAII LEDC timer/channel and RMT LED strip drivers.
   * `/network/` — Wi-Fi, ESP-NOW, NetStack, and NTP client wrappers.

@@ -160,11 +160,10 @@ struct WaveshareKnob18 : detail::Defaults {
   //   - Shared I2C bus (SDA=11, SCL=12), 7-bit address 0x5A
   //   - HAPTIC_EN is hardwired to 3V3 (use I2C MODE standby bit for sleep)
   //   - HAPTIC_TRIG is hardwired to GND (use internal I2C trigger / GO register)
-  //   - Actuator is an LRA (LRA_P / LRA_N): configure FEEDBACK_CONTROL bit 7
-  //     (N_ERM_LRA = 1) and Library 6 (LRA) rather than ERM Library 5.
-  // TODO(halpp): Implement halpp::haptics::Drv2605 on top of I2CDevice + DefaultInstance.
+  //   - Actuator is an LRA (LRA_P / LRA_N): halpp::haptics::Drv2605 configures
+  //     FEEDBACK_CONTROL bit 7 (N_ERM_LRA = 1) and Library 6 (LRA) automatically.
   // ==========================================================================
-  struct Haptics {
+  struct Haptics : detail::Defaults::Haptics {
     static constexpr uint8_t I2C_ADDRESS = I2CConfig::ADDR_HAPTIC;  // 0x5A
     static constexpr bool IS_LRA = true;
   };

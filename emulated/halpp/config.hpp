@@ -19,6 +19,11 @@ struct Defaults {
     static constexpr uint32_t REVERSE_LOCKOUT_US = 20000;
   };
 
+  struct Haptics {
+    static constexpr uint8_t I2C_ADDRESS = 0x5A;
+    static constexpr bool IS_LRA = false;
+  };
+
   struct Audio {
     static constexpr uint8_t DEFAULT_VOLUME = 70;
     static constexpr uint32_t SAMPLE_RATE = 16000;

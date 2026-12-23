@@ -168,6 +168,12 @@ struct SharedDefaults {
     // (rejects detent-spring snap-back ghosts; a human direction reversal takes far longer).
     static constexpr uint32_t REVERSE_LOCKOUT_US = 20000;
   };
+  struct Haptics {
+    static constexpr uint8_t I2C_ADDRESS = 0x5A;  // TI DRV2605 / DRV2605L (fixed 7-bit address)
+    static constexpr uint32_t I2C_FREQ_HZ = 400000;
+    static constexpr gpio_num_t PIN_ENABLE = GPIO_NUM_NC;  // Optional EN pin (NC if wired to 3V3)
+    static constexpr bool IS_LRA = false;                  // true = LRA, false = ERM
+  };
   struct SdCard {
     static constexpr gpio_num_t PIN_SERIAL_CLOCK = GPIO_NUM_NC;  // SD Clock
     static constexpr gpio_num_t PIN_MISO = GPIO_NUM_NC;  // SD Serial Data (Master In Slave Out) D0
