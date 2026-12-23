@@ -77,6 +77,22 @@ class Drv2605 : public DefaultInstance<Drv2605> {
     SmoothHum1 = 94,
   };
 
+  enum class CalibrationMode : uint8_t {
+    None,
+    LoadOrCalibrate,
+    ForceCalibrate,
+  };
+
+  struct CalibrationData {
+    uint8_t comp = 0;
+    uint8_t bemf = 0;
+    uint8_t bemf_gain = 0;
+    uint8_t valid = 0;
+    uint8_t is_lra = 0;
+    uint8_t rated_voltage = 0;
+    uint8_t overdrive_clamp = 0;
+  };
+
   static constexpr uint8_t wait_10ms(uint8_t units) {
     return static_cast<uint8_t>(0x80u | (units & 0x7Fu));
   }
@@ -84,7 +100,7 @@ class Drv2605 : public DefaultInstance<Drv2605> {
   struct Config {
     uint8_t i2c_address = halpp::config::Haptics::I2C_ADDRESS;
     bool is_lra = halpp::config::Haptics::IS_LRA;
-    bool auto_calibrate = false;
+    CalibrationMode calibration = CalibrationMode::LoadOrCalibrate;
     uint8_t rated_voltage = 0;
     uint8_t overdrive_clamp = 0;
   };
@@ -146,9 +162,18 @@ class Drv2605 : public DefaultInstance<Drv2605> {
     return ESP_OK;
   }
   bool is_standby() const { return standby_; }
-  EspResult<> set_realtime_value(uint8_t) { return initialized_ ? ESP_OK : ESP_ERR_INVALID_STATE; }
+  EspResult<> set_realtime_value(int8_t) { return initialized_ ? ESP_OK : ESP_ERR_INVALID_STATE; }
   EspResult<> auto_calibrate(uint32_t = 1500) {
     return initialized_ ? ESP_OK : ESP_ERR_INVALID_STATE;
+  }
+  EspResult<CalibrationData> read_calibration() {
+    if (!initialized_) return EspError(ESP_ERR_INVALID_STATE);
+    return cal_;
+  }
+  EspResult<> apply_calibration(const CalibrationData& cal) {
+    if (!initialized_) return ESP_ERR_INVALID_STATE;
+    cal_ = cal;
+    return ESP_OK;
   }
   EspResult<uint8_t> read_status() { return uint8_t{0xE0}; }
   uint8_t device_id() const { return 7; }
@@ -165,6 +190,7 @@ class Drv2605 : public DefaultInstance<Drv2605> {
   bool initialized_ = false;
   uint8_t last_effect_id_ = 0;
   uint32_t play_count_ = 0;
+  CalibrationData cal_{};
 };
 
 }  // namespace halpp::haptics

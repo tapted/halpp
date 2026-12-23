@@ -8,6 +8,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include "espbase/nvs_store.hpp"
 #include "halpp/i2c/i2c_master.hpp"
 
 namespace halpp::haptics {
@@ -15,6 +16,8 @@ namespace halpp::haptics {
 namespace {
 
 constexpr char TAG[] = "Drv2605";
+
+using Drv2605CalNvs = NvsValue<"halpp_drv2605", "cal", Drv2605::CalibrationData>;
 
 // TI DRV2605 / DRV2605L Register Map
 constexpr uint8_t REG_STATUS = 0x00;
@@ -37,9 +40,16 @@ constexpr uint8_t REG_CONTROL3 = 0x1D;
 
 // Bit masks
 constexpr uint8_t STATUS_DIAG_RESULT = 1u << 3;
+constexpr uint8_t MODE_DEV_RESET = 1u << 7;
 constexpr uint8_t MODE_STANDBY = 1u << 6;
 constexpr uint8_t FEEDBACK_N_ERM_LRA = 1u << 7;
+constexpr uint8_t FEEDBACK_BEMF_GAIN_MASK = 0x03u;
 constexpr uint8_t CONTROL3_LRA_OPEN_LOOP = 1u << 0;
+
+bool calibration_matches_config(const Drv2605::CalibrationData& cal, const Drv2605::Config& cfg) {
+  return cal.valid == 1 && cal.is_lra == (cfg.is_lra ? 1u : 0u) &&
+         cal.rated_voltage == cfg.rated_voltage && cal.overdrive_clamp == cfg.overdrive_clamp;
+}
 
 }  // namespace
 
@@ -75,17 +85,24 @@ EspResult<> Drv2605::init() {
   }
   device_id_ = (status >> 5) & 0x07u;
 
+  // Software-reset to deterministic defaults (important across warm reboots when EN is tied to 3V3).
+  if (EspError err = i2c_dev_.write_reg(REG_MODE, MODE_DEV_RESET)) {
+    return err.log(TAG, "Failed to issue DEV_RESET");
+  }
+  esp_rom_delay_us(1000);
+
   // Exit standby and select Internal Trigger mode (GO register).
   mode_ = Mode::InternalTrigger;
   standby_ = false;
+  cached_single_effect_ = 0;
   if (EspError err = i2c_dev_.write_reg(REG_MODE, static_cast<uint8_t>(mode_))) {
     return err.log(TAG, "Failed to exit standby");
   }
   esp_rom_delay_us(300);
 
-  // Clear RTP and timing offsets so ROM waveforms play unmodified.
+  // Clear RTP and the 4 waveform timing offsets (0x0D..0x10) so ROM waveforms play unmodified.
   if (EspError err = i2c_dev_.write_reg(REG_RTP_INPUT, 0x00)) return err;
-  const uint8_t zero_offsets[5] = {0, 0, 0, 0, 0};
+  const uint8_t zero_offsets[4] = {0, 0, 0, 0};
   if (EspError err = i2c_dev_.write_reg(REG_OVERDRIVE_TIME, zero_offsets)) return err;
 
   // Configure ERM vs. LRA feedback and default ROM library.
@@ -123,9 +140,29 @@ EspResult<> Drv2605::init() {
 
   initialized_ = true;
 
-  if (config_.auto_calibrate) {
-    if (EspError err = auto_calibrate()) {
-      err.log(TAG, "Auto-calibration failed (continuing with default calibration)");
+  if (config_.calibration != CalibrationMode::None) {
+    bool calibrated = false;
+    if (config_.calibration == CalibrationMode::LoadOrCalibrate) {
+      const CalibrationData saved = Drv2605CalNvs::load();
+      if (calibration_matches_config(saved, config_)) {
+        if (EspError err = apply_calibration(saved)) {
+          err.log(TAG, "Failed to apply cached calibration; recalibrating");
+        } else {
+          calibrated = true;
+          ESP_LOGI(TAG, "Restored calibration from NVS (COMP=0x%02X, BEMF=0x%02X, GAIN=%u)",
+                   saved.comp, saved.bemf, static_cast<unsigned>(saved.bemf_gain));
+        }
+      }
+    }
+
+    if (!calibrated) {
+      if (EspError err = auto_calibrate()) {
+        err.log(TAG, "Auto-calibration failed (continuing with default calibration)");
+      } else if (auto cal = read_calibration()) {
+        if (EspError save_err = Drv2605CalNvs::save(*cal)) {
+          save_err.log(TAG, "Failed to save calibration to NVS");
+        }
+      }
     }
   }
 
@@ -146,6 +183,7 @@ EspResult<> Drv2605::reset() {
   i2c_dev_.reset();
   initialized_ = false;
   standby_ = false;
+  cached_single_effect_ = 0;
   return ret;
 }
 
@@ -154,8 +192,11 @@ EspResult<> Drv2605::play_id(uint8_t waveform_id) {
   if (standby_) {
     if (EspError err = set_standby(false)) return err;
   }
-  const uint8_t seq[2] = {waveform_id, 0x00};
-  if (EspError err = i2c_dev_.write_reg(REG_WAVESEQ1, seq)) return err;
+  if (waveform_id != cached_single_effect_) {
+    const uint8_t seq[2] = {waveform_id, 0x00};
+    if (EspError err = i2c_dev_.write_reg(REG_WAVESEQ1, seq)) return err;
+    cached_single_effect_ = waveform_id;
+  }
   return i2c_dev_.write_reg(REG_GO, 0x01);
 }
 
@@ -166,6 +207,7 @@ EspResult<> Drv2605::play_sequence(std::span<const uint8_t> slots) {
     if (EspError err = set_standby(false)) return err;
   }
 
+  cached_single_effect_ = 0;
   std::array<uint8_t, MAX_SEQUENCE_SLOTS + 1> buf{};
   buf[0] = REG_WAVESEQ1;
   const size_t count = slots.size();
@@ -216,9 +258,9 @@ EspResult<> Drv2605::set_standby(bool standby) {
   return ESP_OK;
 }
 
-EspResult<> Drv2605::set_realtime_value(uint8_t value) {
+EspResult<> Drv2605::set_realtime_value(int8_t value) {
   if (!initialized_) return ESP_ERR_INVALID_STATE;
-  return i2c_dev_.write_reg(REG_RTP_INPUT, value);
+  return i2c_dev_.write_reg(REG_RTP_INPUT, static_cast<uint8_t>(value));
 }
 
 EspResult<> Drv2605::auto_calibrate(uint32_t timeout_ms) {
@@ -268,6 +310,36 @@ EspResult<> Drv2605::auto_calibrate(uint32_t timeout_ms) {
   if (auto r = i2c_dev_.read_reg(REG_AUTOCAL_BEMF)) bemf = *r;
   ESP_LOGI(TAG, "Auto-calibration complete (COMP=0x%02X, BEMF=0x%02X)", comp, bemf);
   return ESP_OK;
+}
+
+EspResult<Drv2605::CalibrationData> Drv2605::read_calibration() {
+  if (!initialized_) return EspError(ESP_ERR_INVALID_STATE);
+
+  CalibrationData cal{};
+  if (EspError err = EspError::check(i2c_dev_.read_reg(REG_AUTOCAL_COMP), &cal.comp)) return err;
+  if (EspError err = EspError::check(i2c_dev_.read_reg(REG_AUTOCAL_BEMF), &cal.bemf)) return err;
+
+  uint8_t feedback = 0;
+  if (EspError err = EspError::check(i2c_dev_.read_reg(REG_FEEDBACK_CTRL), &feedback)) return err;
+  cal.bemf_gain = feedback & FEEDBACK_BEMF_GAIN_MASK;
+  cal.valid = 1;
+  cal.is_lra = config_.is_lra ? 1u : 0u;
+  cal.rated_voltage = config_.rated_voltage;
+  cal.overdrive_clamp = config_.overdrive_clamp;
+  return cal;
+}
+
+EspResult<> Drv2605::apply_calibration(const CalibrationData& cal) {
+  if (!initialized_) return ESP_ERR_INVALID_STATE;
+
+  const uint8_t regs[2] = {cal.comp, cal.bemf};
+  if (EspError err = i2c_dev_.write_reg(REG_AUTOCAL_COMP, regs)) return err;
+
+  uint8_t feedback = 0;
+  if (EspError err = EspError::check(i2c_dev_.read_reg(REG_FEEDBACK_CTRL), &feedback)) return err;
+  feedback = static_cast<uint8_t>((feedback & ~FEEDBACK_BEMF_GAIN_MASK) |
+                                  (cal.bemf_gain & FEEDBACK_BEMF_GAIN_MASK));
+  return i2c_dev_.write_reg(REG_FEEDBACK_CTRL, feedback);
 }
 
 EspResult<uint8_t> Drv2605::read_status() {

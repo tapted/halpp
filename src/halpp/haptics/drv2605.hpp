@@ -86,6 +86,23 @@ class Drv2605 : public DefaultInstance<Drv2605> {
     SmoothHum1 = 94,
   };
 
+  enum class CalibrationMode : uint8_t {
+    None,             // Keep DRV2605 power-on defaults (no auto-calibration, no NVS access)
+    LoadOrCalibrate,  // Load cached calibration from NVS; run auto-cal and save if missing/stale
+    ForceCalibrate,   // Always run auto-calibration on init() and save the result to NVS
+  };
+
+  // Persisted closed-loop calibration parameters (TI DRV2605L regs 0x18, 0x19, 0x1A[1:0]).
+  struct CalibrationData {
+    uint8_t comp = 0;       // AUTOCAL_COMP (0x18)
+    uint8_t bemf = 0;       // AUTOCAL_BEMF (0x19)
+    uint8_t bemf_gain = 0;  // FEEDBACK_CONTROL[1:0] (0..3)
+    uint8_t valid = 0;      // 1 = populated by a passing auto_calibrate()
+    uint8_t is_lra = 0;
+    uint8_t rated_voltage = 0;
+    uint8_t overdrive_clamp = 0;
+  };
+
   // Encodes a sequence wait slot (units * 10 ms, up to 1270 ms) for play_sequence().
   static constexpr uint8_t wait_10ms(uint8_t units) {
     return static_cast<uint8_t>(0x80u | (units & 0x7Fu));
@@ -96,7 +113,7 @@ class Drv2605 : public DefaultInstance<Drv2605> {
     uint32_t i2c_freq_hz = halpp::config::Haptics::I2C_FREQ_HZ;
     bool is_lra = halpp::config::Haptics::IS_LRA;
     gpio_num_t enable_pin = halpp::config::Haptics::PIN_ENABLE;
-    bool auto_calibrate = false;  // Run ~1 s closed-loop auto-calibration during init()
+    CalibrationMode calibration = CalibrationMode::LoadOrCalibrate;
     uint8_t rated_voltage = 0;    // 0 = keep chip default (0x3E)
     uint8_t overdrive_clamp = 0;  // 0 = keep chip default (0x8C)
   };
@@ -132,11 +149,16 @@ class Drv2605 : public DefaultInstance<Drv2605> {
   EspResult<> set_standby(bool standby);
   bool is_standby() const { return standby_; }
 
-  // Sets the Real-Time Playback amplitude register (effective in Mode::RealTimePlayback).
-  EspResult<> set_realtime_value(uint8_t value);
+  // Sets the Real-Time Playback signed amplitude (-127..+127, matching default signed RTP format;
+  // effective in Mode::RealTimePlayback).
+  EspResult<> set_realtime_value(int8_t value);
 
   // Runs closed-loop auto-calibration for the configured ERM/LRA actuator.
   EspResult<> auto_calibrate(uint32_t timeout_ms = 1500);
+
+  // Reads or applies the closed-loop calibration registers (COMP, BEMF, BEMF_GAIN).
+  EspResult<CalibrationData> read_calibration();
+  EspResult<> apply_calibration(const CalibrationData& cal);
 
   EspResult<uint8_t> read_status();
   uint8_t device_id() const { return device_id_; }
@@ -149,6 +171,7 @@ class Drv2605 : public DefaultInstance<Drv2605> {
   bool standby_ = false;
   bool initialized_ = false;
   uint8_t device_id_ = 0;
+  uint8_t cached_single_effect_ = 0;
 };
 
 }  // namespace halpp::haptics
