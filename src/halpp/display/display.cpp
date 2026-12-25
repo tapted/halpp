@@ -201,7 +201,7 @@ IRAM_ATTR bool Display::on_color_trans_done(esp_lcd_panel_io_handle_t /*panel_io
   if (display->lv_display_) {
     lv_display_flush_ready(display->lv_display_);
     if (display->next_flush_is_last_) {
-      display->is_flushing_ = false;
+      display->is_flushing_.store(false, std::memory_order_release);
       display->next_flush_is_last_ = false;
     }
   }
@@ -273,11 +273,14 @@ EspResult<> Display::init_lvgl(void (*on_screen_timer_tick_cb)()) {
   lv_display_set_buffers(lv_display_, buf1, buf2, buffer_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
 
   // 6. Set up the flush callback using the new v9 signature
+  if (!flush_sem_) {
+    flush_sem_ = xSemaphoreCreateBinary();
+  }
   lv_display_set_flush_cb(
       lv_display_, [](lv_display_t* disp, const lv_area_t* area, uint8_t* px_map) {
         Display* display = static_cast<Display*>(lv_display_get_user_data(disp));
         const bool is_last = lv_display_flush_is_last(disp);
-        display->is_flushing_ = true;
+        display->is_flushing_.store(true, std::memory_order_release);
         display->next_flush_is_last_ = is_last;
 
         if (display->waiting_for_frame_start_) {
@@ -328,6 +331,10 @@ EspResult<> Display::init_lvgl(void (*on_screen_timer_tick_cb)()) {
         if (!res) {
           ESP_LOGE(TAG, "Failed to draw LVGL area (%d,%d)-(%d,%d): %s", area->x1, area->y1,
                    area->x2, area->y2, esp_err_to_name(res.error()));
+          if (is_last) {
+            display->is_flushing_.store(false, std::memory_order_release);
+            display->next_flush_is_last_ = false;
+          }
           // Say we're ready to avoid deadlocking LVGL, even though the display is in a bad state.
           lv_display_flush_ready(display->lv_display_);
         }
@@ -342,6 +349,20 @@ EspResult<> Display::init_lvgl(void (*on_screen_timer_tick_cb)()) {
   lvgl_cpu_lock.enable(true, "lvgl_cpu");
   lvgl_task.start(lvgl_task_config, nullptr, lvgl_step_function);
   return ESP_OK;
+}
+
+void Display::refresh_now() {
+  if (!lv_display_) return;
+  ScopedPmLock cpu_boost(lvgl_cpu_lock);
+  Display::Guard lock;
+  lv_refr_now(lv_display_);
+  // Wait for the final async DMA transfer to finish hitting panel GRAM so callers
+  // (e.g. wake_up_screen() starting a backlight fade-in) never reveal a stale frame.
+  if (flush_sem_) {
+    while (is_flushing_.load(std::memory_order_acquire)) {
+      if (xSemaphoreTake(flush_sem_, pdMS_TO_TICKS(50)) != pdTRUE) break;
+    }
+  }
 }
 
 EspResult<> Display::reset() {

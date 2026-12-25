@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <esp_lcd_types.h>
 #include <freertos/FreeRTOS.h>
@@ -48,12 +49,14 @@ class Display : public DisplayBase {
   void wait_for_hardware_ready();
 
   bool is_initialized() const { return panel_handle_ != nullptr; }
-  bool is_lvgl_flushing() const { return is_flushing_; }
+  bool is_lvgl_flushing() const { return is_flushing_.load(std::memory_order_acquire); }
   void ensure_flushed() { xSemaphoreTake(flush_sem_, portMAX_DELAY); }
   void begin_direct();
   void wait_for_te(uint32_t timeout_ms = 25);
 
   EspResult<> init_lvgl(void (*on_screen_timer_tick)() = nullptr);
+  // Synchronously renders dirty LVGL areas and waits for the final DMA chunk to hit panel GRAM.
+  void refresh_now();
   lv_display_t* get_lv_display() const { return lv_display_; }
   esp_lcd_panel_io_handle_t get_io_handle() const { return config_.io_handle; }
   esp_lcd_panel_handle_t get_panel_handle() const { return panel_handle_; }
@@ -116,7 +119,7 @@ class Display : public DisplayBase {
   std::optional<GpioIsr> te_irq_;
   bool waiting_for_frame_start_ = true;
   bool next_flush_is_last_ = false;
-  bool is_flushing_ = false;
+  std::atomic<bool> is_flushing_{false};
 
   // Non-copyable, non-movable, so we can pass `this` as user_ctx.
   Display(const Display&) = delete;

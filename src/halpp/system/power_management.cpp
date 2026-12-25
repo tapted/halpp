@@ -179,15 +179,23 @@ bool wake_up_screen(int8_t level) {
     // Abort the hardware shutdown if we caught it mid-fade
     screen_poweroff_timer.stop();
 
-    // Fade the backlight back to its previous brightness
-    uint8_t target_backlight = (level >= 0) ? static_cast<uint8_t>(level) : saved_backlight;
-    Display::instance().set_backlight(BacklightState::On, target_backlight,
-                                      static_cast<int>(pm_config.fade_in_ms));
+    const bool was_off = (display_power_state() == DisplayPowerState::Off);
 
     if (pm_config.on_sleep_state_changed) {
       pm_config.on_sleep_state_changed(false);
     }
     detail::set_display_power_state(DisplayPowerState::Awake);
+
+    // Flush any UI updates triggered by the Awake transition (e.g. widgets that paused
+    // rendering while Off) into panel GRAM before the backlight begins fading in.
+    if (was_off) {
+      Display::instance().refresh_now();
+    }
+
+    // Fade the backlight back to its previous brightness
+    uint8_t target_backlight = (level >= 0) ? static_cast<uint8_t>(level) : saved_backlight;
+    Display::instance().set_backlight(BacklightState::On, target_backlight,
+                                      static_cast<int>(pm_config.fade_in_ms));
 
     if (pm_config.disable_touch_on_sleep && set_touch_enabled_callback) {
       set_touch_enabled_callback(true);
