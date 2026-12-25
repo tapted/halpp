@@ -29,6 +29,7 @@ using LVGLConfig = halpp::config::lvgl;
 // LVGL is global, so no point putting these on the Display instance. They are shared across all
 // displays.
 static std::recursive_mutex lvgl_mutex;
+static uint32_t lvgl_lock_depth = 0;  // Guarded exclusively by lvgl_mutex.
 
 using LVGLTaskType = std::conditional_t<  //
     LVGLConfig::USE_MAIN_LOOP,            //
@@ -54,9 +55,13 @@ static void (*on_screen_timer_tick)() = nullptr;
 static std::optional<uint32_t> lvgl_step_function(LVGLTaskType&) {
   ScopedPmLock cpu_boost(lvgl_cpu_lock);
   std::lock_guard lock(lvgl_mutex);
+  // Treat the step itself as an outer lock so any Display::Guard acquired inside an LVGL
+  // callback does not spuriously re-notify lvgl_task; lv_timer_handler() returns the next delay.
+  ++lvgl_lock_depth;
 
   if (on_screen_timer_tick) on_screen_timer_tick();
   uint32_t delay_ms = lv_timer_handler();
+  --lvgl_lock_depth;
   if (delay_ms == LV_NO_TIMER_READY) return std::nullopt;
   return delay_ms;
 }
@@ -180,11 +185,15 @@ void Display::begin_direct() {
 
 void DisplayBase::DisplayLock::lock() {
   lvgl_mutex.lock();
+  ++lvgl_lock_depth;
 }
 
 void DisplayBase::DisplayLock::unlock() {
+  const bool outermost = (--lvgl_lock_depth == 0);
   lvgl_mutex.unlock();
-  DisplayBase::notify();  // Notify the LVGL task to run immediately after unlocking
+  if (outermost) {
+    DisplayBase::notify();  // Notify the LVGL task once the outermost guard releases
+  }
 }
 
 void DisplayBase::notify() {
