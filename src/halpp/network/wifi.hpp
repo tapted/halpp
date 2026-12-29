@@ -24,24 +24,16 @@ struct WifiConfig {
   // restores ceiling power on WIFI_EVENT_STA_BSS_RSSI_LOW or disconnect.
   bool adaptive_tx_power = false;
 
-  // Auto-reconnect backoff tuning (used when auto_reconnect is true).
-  // Phase 1 retries with exponential backoff + jitter (reconnect_initial_ms ..
-  // reconnect_max_backoff_ms) for reconnect_backoff_window_ms. After that window, the Wi-Fi radio
-  // is stopped (esp_wifi_stop) between retries and polled every reconnect_dormant_ms (0 disables
-  // dormant radio shutdown and keeps retrying at reconnect_max_backoff_ms).
-  uint32_t reconnect_initial_ms = 1000;
-  uint32_t reconnect_max_backoff_ms = 30000;
-  uint32_t reconnect_backoff_window_ms = 60000;
-  uint32_t reconnect_dormant_ms = 60000;
+  // With auto_reconnect, failed connects are retried on main_loop with exponential backoff and
+  // jitter (1 s doubling up to 60 s). If true, the radio is stopped (esp_wifi_stop) between
+  // attempts to save power; otherwise it stays on.
+  bool radio_off_between_retries = false;
 
   // Decoupled Event Callbacks
   void (*on_ready)(EspResult<std::string> qrcode, void* ctx) = nullptr;
   void (*on_got_ip)(const esp_netif_ip_info_t& ip_info, void* ctx) = nullptr;
   void (*on_disconnected)(void* ctx) = nullptr;
   void* ctx = nullptr;  // Opaque pointer to the owning class
-
-  // Loop used to schedule backoff retries and radio stop/start (default: main_loop).
-  MainLoopBase* loop = &main_loop;
 };
 
 // The Wi-Fi Station Handle
@@ -58,14 +50,16 @@ class WifiSta {
   void start(const WifiConfig& config);
   void reset();
 
+  // disconnect() and reconnect() must be called on main_loop (they share state with the retry
+  // logic). reconnect() also resets the backoff and restarts a stopped radio immediately.
   EspResult<> disconnect();
-  EspResult<> reconnect();  // Manual trigger (also wakes a dormant radio immediately)
+  EspResult<> reconnect();
   EspResult<> set_max_tx_power_dbm(int8_t dbm);
   EspResult<int8_t> get_rssi() const;
   void update_adaptive_tx_power();
 
-  bool is_provisioning() const { return provisioning_; }
-  bool is_connected() const { return connected_.load(std::memory_order_acquire); }
+  bool is_provisioning() const { return provisioning_.load(); }
+  bool is_connected() const { return connected_.load(); }
 
  private:
   WifiSta(const WifiSta&) = delete;
@@ -78,28 +72,24 @@ class WifiSta {
   esp_event_handler_instance_t ip_handler_ = nullptr;
 
   WifiConfig config_;
+  // Shared between the sys_evt task and main_loop (plain loads/stores only).
   std::atomic<bool> initialized_{false};
-  bool provisioning_ = false;
-
-  // Connection and auto-reconnect state. Atomics coordinate sys_evt callbacks with config_.loop.
+  std::atomic<bool> provisioning_{false};
   std::atomic<bool> connected_{false};
-  std::atomic<bool> manual_disconnect_{false};
-  std::atomic<bool> radio_sleeping_{false};
-  std::atomic<bool> disconnect_pending_{false};
-  std::atomic<bool> pending_disconnect_was_connected_{false};
-  std::atomic<uint8_t> pending_disconnect_reason_{0};
-  std::atomic<uint8_t> last_logged_reason_{0};
-  std::atomic<bool> in_dormant_{false};
-  std::atomic<uint16_t> retry_count_{0};
-  std::atomic<uint32_t> reconnect_handle_{0};
-  uint32_t outage_start_ms_ = 0;
+  std::atomic<uint8_t> last_reason_{0};  // Last disconnect reason, handed to main_loop.
+
+  // Auto-reconnect state, owned by main_loop.
+  bool manual_disconnect_ = false;
+  bool radio_off_ = false;
+  uint8_t retries_ = 0;  // Saturating.
+  MainLoopBase::DelayedHandle retry_timer_{};
 
   EspResult<std::string> perform_background_init();
-  void reset_reconnect_state();
-  void cancel_reconnect_timer();
-  void schedule_reconnect(uint32_t delay_ms);
+  void clear_retry_state();
+  bool schedule_retry();
   void on_disconnected_loop();
-  void on_reconnect_timer();
+  void on_got_ip_loop();
+  void on_retry_timer();
 
   // Static trampoline to route C-events back to the C++ object instance
   static void event_trampoline(void* arg, esp_event_base_t event_base, int32_t event_id,
