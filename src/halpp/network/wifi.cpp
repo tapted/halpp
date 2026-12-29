@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <esp_dpp.h>
 #include <esp_event.h>
+#include <esp_random.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
+#include <limits>
 #include <string.h>
 #include <string>
 
@@ -19,6 +22,73 @@ static constinit std::string dpp_uri;
 static SemaphoreHandle_t uri_ready_sem_ = nullptr;
 
 namespace {
+
+const char* disconnect_reason_name(uint8_t reason) {
+  switch (reason) {
+    case WIFI_REASON_UNSPECIFIED:
+      return "UNSPECIFIED";
+    case WIFI_REASON_AUTH_EXPIRE:
+      return "AUTH_EXPIRE";
+    case WIFI_REASON_AUTH_LEAVE:
+      return "AUTH_LEAVE";
+    case WIFI_REASON_DISASSOC_DUE_TO_INACTIVITY:
+      return "INACTIVITY";
+    case WIFI_REASON_ASSOC_TOOMANY:
+      return "ASSOC_TOOMANY";
+    case WIFI_REASON_ASSOC_LEAVE:
+      return "ASSOC_LEAVE";
+    case WIFI_REASON_MIC_FAILURE:
+      return "MIC_FAILURE";
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+      return "4WAY_TIMEOUT";
+    case WIFI_REASON_GROUP_KEY_UPDATE_TIMEOUT:
+      return "GROUP_KEY_TIMEOUT";
+    case WIFI_REASON_802_1X_AUTH_FAILED:
+      return "802_1X_AUTH_FAIL";
+    case WIFI_REASON_BEACON_TIMEOUT:
+      return "BEACON_TIMEOUT";
+    case WIFI_REASON_NO_AP_FOUND:
+      return "NO_AP_FOUND";
+    case WIFI_REASON_AUTH_FAIL:
+      return "AUTH_FAIL";
+    case WIFI_REASON_ASSOC_FAIL:
+      return "ASSOC_FAIL";
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+      return "HANDSHAKE_TIMEOUT";
+    case WIFI_REASON_CONNECTION_FAIL:
+      return "CONNECTION_FAIL";
+    case WIFI_REASON_AP_TSF_RESET:
+      return "AP_TSF_RESET";
+    case WIFI_REASON_ROAMING:
+      return "ROAMING";
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+      return "NO_COMPAT_SECURITY";
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+      return "AUTHMODE_THRESHOLD";
+    case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
+      return "RSSI_THRESHOLD";
+    default:
+      return "UNKNOWN";
+  }
+}
+
+uint32_t apply_jitter_ms(uint32_t base_ms, uint32_t pct) {
+  if (base_ms == 0 || pct == 0) return base_ms;
+  const uint32_t spread =
+      std::max<uint32_t>(1u, static_cast<uint32_t>((static_cast<uint64_t>(base_ms) * pct) / 100u));
+  const uint32_t offset = esp_random() % (2u * spread + 1u);
+  const uint32_t low = base_ms > spread ? base_ms - spread : 1u;
+  return low + offset;
+}
+
+uint32_t compute_active_backoff_ms(const WifiConfig& cfg, uint16_t retry_index) {
+  const uint32_t initial = std::max<uint32_t>(cfg.reconnect_initial_ms, 100u);
+  const uint32_t cap = std::max<uint32_t>(initial, cfg.reconnect_max_backoff_ms);
+  const uint32_t shift = std::min<uint32_t>(retry_index, 16u);
+  const uint64_t scaled = static_cast<uint64_t>(initial) << shift;
+  const uint32_t base = static_cast<uint32_t>(std::min<uint64_t>(scaled, cap));
+  return apply_jitter_ms(base, 20u);
+}
 
 // https://github.com/espressif/esp-idf/blob/v6.0.2/examples/wifi/wifi_easy_connect/dpp-enrollee/main/dpp_enrollee_main.c
 EspResult<std::string> start_dpp_provisioning(const std::string& listen_channel) {
@@ -56,11 +126,12 @@ EspResult<std::string> start_dpp_provisioning(const std::string& listen_channel)
 }  // namespace
 
 void WifiSta::start(const WifiConfig& config) {
-  if (initialized_) {
+  if (initialized_.load(std::memory_order_acquire)) {
     if (config.on_ready) config.on_ready(ESP_ERR_INVALID_STATE, config.ctx);
     return;
   }
   config_ = config;
+  reset_reconnect_state();
 
   ESP_LOGI(TAG, "Spawning background WiFi initialization on Core 0 from Core %d", xPortGetCoreID());
 
@@ -136,12 +207,14 @@ EspResult<std::string> WifiSta::perform_background_init() {
   if (wifi_config.sta.ssid[0] == '\0') {
     ESP_LOGI(TAG, "No Wi-Fi credentials provided or stored. Starting DPP provisioning...");
     provisioning_ = true;
-    initialized_ = true;
+    initialized_.store(true, std::memory_order_release);
     // Returns the QR code string
     return start_dpp_provisioning("6");
   }
 
   esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+
+  initialized_.store(true, std::memory_order_release);
 
   // 5. Start the Radio (BLOCKING: ~100-200ms)
   // This triggers WIFI_EVENT_STA_START asynchronously
@@ -150,12 +223,161 @@ EspResult<std::string> WifiSta::perform_background_init() {
     return err;
   }
 
-  initialized_ = true;
   return std::string{};  // Success (Empty string indicates no provisioning needed)
 }
 
+void WifiSta::reset_reconnect_state() {
+  cancel_reconnect_timer();
+  connected_.store(false, std::memory_order_release);
+  manual_disconnect_.store(false, std::memory_order_release);
+  radio_sleeping_.store(false, std::memory_order_release);
+  disconnect_pending_.store(false, std::memory_order_release);
+  pending_disconnect_was_connected_.store(false, std::memory_order_relaxed);
+  pending_disconnect_reason_.store(0, std::memory_order_relaxed);
+  last_logged_reason_.store(0, std::memory_order_release);
+  in_dormant_.store(false, std::memory_order_release);
+  retry_count_.store(0, std::memory_order_release);
+  outage_start_ms_ = 0;
+}
+
+void WifiSta::cancel_reconnect_timer() {
+  const uint32_t raw = reconnect_handle_.exchange(0, std::memory_order_acq_rel);
+  if (raw != 0 && config_.loop) {
+    config_.loop->cancel_delayed(MainLoopBase::DelayedHandle{raw});
+  }
+}
+
+void WifiSta::schedule_reconnect(uint32_t delay_ms) {
+  if (!config_.loop) return;
+  cancel_reconnect_timer();
+  auto handle = config_.loop->post_delayed<&WifiSta::on_reconnect_timer>(delay_ms, this);
+  if (handle) {
+    reconnect_handle_.store(handle.value, std::memory_order_release);
+  } else {
+    ESP_LOGW(TAG, "Failed to schedule Wi-Fi reconnect on main loop");
+  }
+}
+
+void WifiSta::on_disconnected_loop() {
+  if (!disconnect_pending_.exchange(false, std::memory_order_acq_rel)) return;
+  if (!initialized_.load(std::memory_order_acquire) || !config_.auto_reconnect ||
+      manual_disconnect_.load(std::memory_order_acquire) ||
+      connected_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  const uint8_t reason = pending_disconnect_reason_.load(std::memory_order_relaxed);
+  const bool was_connected = pending_disconnect_was_connected_.load(std::memory_order_relaxed);
+  const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
+  const uint16_t prev_retries = retry_count_.load(std::memory_order_relaxed);
+
+  if (prev_retries == 0) {
+    outage_start_ms_ = now_ms;
+    in_dormant_.store(false, std::memory_order_release);
+  }
+
+  const uint32_t elapsed_ms = prev_retries == 0 ? 0u : (now_ms - outage_start_ms_);
+  const bool can_sleep_radio = !provisioning_;
+  const bool was_dormant = in_dormant_.load(std::memory_order_acquire);
+  const bool enter_dormant = can_sleep_radio && config_.reconnect_dormant_ms > 0 &&
+                             (was_dormant || elapsed_ms >= config_.reconnect_backoff_window_ms);
+
+  const uint16_t attempts = prev_retries < std::numeric_limits<uint16_t>::max()
+                                ? static_cast<uint16_t>(prev_retries + 1u)
+                                : prev_retries;
+  retry_count_.store(attempts, std::memory_order_release);
+
+  const uint8_t prev_reason = last_logged_reason_.exchange(reason, std::memory_order_acq_rel);
+
+  if (enter_dormant) {
+    if (!was_dormant) {
+      in_dormant_.store(true, std::memory_order_release);
+      if (prev_retries == 0) {
+        ESP_LOGW(TAG, "%s (%s=%u); stopping Wi-Fi radio and polling every %lus.",
+                 was_connected ? "Disconnected from AP" : "Could not connect to AP",
+                 disconnect_reason_name(reason), reason,
+                 static_cast<unsigned long>(config_.reconnect_dormant_ms / 1000u));
+      } else {
+        ESP_LOGW(TAG,
+                 "AP still unavailable after %lus (%u attempts, %s=%u); stopping Wi-Fi radio and "
+                 "polling every %lus.",
+                 static_cast<unsigned long>(elapsed_ms / 1000u), static_cast<unsigned>(attempts),
+                 disconnect_reason_name(reason), reason,
+                 static_cast<unsigned long>(config_.reconnect_dormant_ms / 1000u));
+      }
+    } else if (reason != prev_reason) {
+      ESP_LOGW(TAG, "Wi-Fi poll failure reason changed (%s=%u, attempt %u).",
+               disconnect_reason_name(reason), reason, static_cast<unsigned>(attempts));
+    } else {
+      ESP_LOGD(TAG, "Dormant poll attempt %u failed (%s=%u); stopping Wi-Fi radio.",
+               static_cast<unsigned>(attempts), disconnect_reason_name(reason), reason);
+    }
+
+    radio_sleeping_.store(true, std::memory_order_release);
+    if (esp_err_t err = esp_wifi_stop(); err != ESP_OK) {
+      radio_sleeping_.store(false, std::memory_order_release);
+      ESP_LOGW(TAG, "esp_wifi_stop() failed during dormant backoff: %s", esp_err_to_name(err));
+    }
+    schedule_reconnect(apply_jitter_ms(config_.reconnect_dormant_ms, 10u));
+    return;
+  }
+
+  if (prev_retries == 0) {
+    if (was_connected) {
+      ESP_LOGW(TAG, "Disconnected from AP (%s=%u); reconnecting with backoff.",
+               disconnect_reason_name(reason), reason);
+    } else {
+      ESP_LOGW(TAG, "Could not connect to AP (%s=%u); retrying with backoff.",
+               disconnect_reason_name(reason), reason);
+    }
+  } else if (reason != prev_reason) {
+    ESP_LOGW(TAG, "Wi-Fi connect failure reason changed (%s=%u, attempt %u).",
+             disconnect_reason_name(reason), reason, static_cast<unsigned>(attempts));
+  }
+
+  uint32_t delay_ms = compute_active_backoff_ms(config_, prev_retries);
+  if (can_sleep_radio && config_.reconnect_dormant_ms > 0 &&
+      elapsed_ms < config_.reconnect_backoff_window_ms) {
+    const uint32_t remaining_ms = config_.reconnect_backoff_window_ms - elapsed_ms;
+    if (delay_ms > remaining_ms && remaining_ms >= config_.reconnect_initial_ms) {
+      delay_ms = remaining_ms;
+    }
+  }
+  ESP_LOGD(TAG, "Wi-Fi retry #%u in %lu ms (%s=%u).", static_cast<unsigned>(attempts),
+           static_cast<unsigned long>(delay_ms), disconnect_reason_name(reason), reason);
+  schedule_reconnect(delay_ms);
+}
+
+void WifiSta::on_reconnect_timer() {
+  if (reconnect_handle_.exchange(0, std::memory_order_acq_rel) == 0) return;
+  if (!initialized_.load(std::memory_order_acquire) || !config_.auto_reconnect ||
+      manual_disconnect_.load(std::memory_order_acquire) ||
+      connected_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  const unsigned next_attempt =
+      static_cast<unsigned>(retry_count_.load(std::memory_order_relaxed)) + 1u;
+  if (radio_sleeping_.exchange(false, std::memory_order_acq_rel)) {
+    ESP_LOGD(TAG, "Waking Wi-Fi radio for reconnect attempt #%u.", next_attempt);
+    if (esp_err_t err = esp_wifi_start(); err != ESP_OK) {
+      ESP_LOGW(TAG, "esp_wifi_start() failed on reconnect: %s", esp_err_to_name(err));
+      radio_sleeping_.store(true, std::memory_order_release);
+      schedule_reconnect(apply_jitter_ms(config_.reconnect_dormant_ms, 10u));
+    }
+    // WIFI_EVENT_STA_START will trigger esp_wifi_connect().
+  } else {
+    ESP_LOGD(TAG, "Wi-Fi reconnect attempt #%u.", next_attempt);
+    if (esp_err_t err = esp_wifi_connect(); err != ESP_OK) {
+      ESP_LOGW(TAG, "esp_wifi_connect() failed on reconnect: %s", esp_err_to_name(err));
+      schedule_reconnect(
+          compute_active_backoff_ms(config_, retry_count_.load(std::memory_order_relaxed)));
+    }
+  }
+}
+
 void WifiSta::reset() {
-  if (initialized_) {
+  if (initialized_.exchange(false, std::memory_order_acq_rel)) {
     // 1. Deafen the events immediately to prevent auto-reconnect loops
     if (wifi_handler_)
       esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_handler_);
@@ -163,6 +385,9 @@ void WifiSta::reset() {
       esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_handler_);
     wifi_handler_ = nullptr;
     ip_handler_ = nullptr;
+
+    reset_reconnect_state();
+    provisioning_ = false;
 
     // 2. Shut down hardware
     esp_wifi_disconnect();
@@ -173,28 +398,46 @@ void WifiSta::reset() {
       esp_netif_destroy(netif_sta_);
       netif_sta_ = nullptr;
     }
-    initialized_ = false;
   }
 }
 
 EspResult<> WifiSta::disconnect() {
-  if (!initialized_) return ESP_ERR_INVALID_STATE;
+  if (!initialized_.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
+  manual_disconnect_.store(true, std::memory_order_release);
+  disconnect_pending_.store(false, std::memory_order_release);
+  cancel_reconnect_timer();
+  if (radio_sleeping_.load(std::memory_order_acquire)) {
+    return ESP_OK;
+  }
   return esp_wifi_disconnect();
 }
 
 EspResult<> WifiSta::reconnect() {
-  if (!initialized_) return ESP_ERR_INVALID_STATE;
+  if (!initialized_.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
+  manual_disconnect_.store(false, std::memory_order_release);
+  disconnect_pending_.store(false, std::memory_order_release);
+  cancel_reconnect_timer();
+  retry_count_.store(0, std::memory_order_release);
+  in_dormant_.store(false, std::memory_order_release);
+  last_logged_reason_.store(0, std::memory_order_release);
+  if (radio_sleeping_.exchange(false, std::memory_order_acq_rel)) {
+    esp_err_t err = esp_wifi_start();
+    if (err != ESP_OK) {
+      radio_sleeping_.store(true, std::memory_order_release);
+    }
+    return err;
+  }
   return esp_wifi_connect();
 }
 
 EspResult<> WifiSta::set_max_tx_power_dbm(int8_t dbm) {
-  if (!initialized_) return ESP_ERR_INVALID_STATE;
+  if (!initialized_.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
   const int8_t clamped_dbm = std::clamp<int8_t>(dbm, 2, 20);
   return esp_wifi_set_max_tx_power(static_cast<int8_t>(clamped_dbm * 4));
 }
 
 EspResult<int8_t> WifiSta::get_rssi() const {
-  if (!initialized_) return ESP_ERR_INVALID_STATE;
+  if (!initialized_.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
   int rssi = 0;
   if (esp_err_t err = esp_wifi_sta_get_rssi(&rssi); err != ESP_OK) {
     return err;
@@ -203,7 +446,7 @@ EspResult<int8_t> WifiSta::get_rssi() const {
 }
 
 void WifiSta::update_adaptive_tx_power() {
-  if (!initialized_ || !config_.adaptive_tx_power) return;
+  if (!initialized_.load(std::memory_order_acquire) || !config_.adaptive_tx_power) return;
 
   const int8_t ceiling =
       config_.max_tx_power_dbm > 0 ? std::clamp<int8_t>(config_.max_tx_power_dbm, 2, 20) : 20;
@@ -240,7 +483,13 @@ void WifiSta::event_trampoline(void* arg, esp_event_base_t event_base, int32_t e
       ESP_LOGI(TAG, "Driver started. Beginning DPP listening phase.");
       esp_supp_dpp_start_listen();
     } else {
-      ESP_LOGI(TAG, "Driver started. Connecting...");
+      const uint16_t retries = instance->retry_count_.load(std::memory_order_relaxed);
+      if (retries == 0) {
+        ESP_LOGI(TAG, "Driver started. Connecting...");
+      } else {
+        ESP_LOGD(TAG, "Driver started for reconnect attempt #%u.",
+                 static_cast<unsigned>(retries) + 1u);
+      }
       esp_wifi_connect();
     }
 
@@ -276,7 +525,8 @@ void WifiSta::event_trampoline(void* arg, esp_event_base_t event_base, int32_t e
     }
 
   } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-    ESP_LOGW(TAG, "Disconnected from AP.");
+    const uint8_t reason =
+        event_data ? static_cast<const wifi_event_sta_disconnected_t*>(event_data)->reason : 0;
 
     if (instance->config_.adaptive_tx_power) {
       const int8_t ceiling = instance->config_.max_tx_power_dbm > 0
@@ -284,16 +534,47 @@ void WifiSta::event_trampoline(void* arg, esp_event_base_t event_base, int32_t e
                                  : 20;
       esp_wifi_set_max_tx_power(static_cast<int8_t>(ceiling * 4));
     }
-    if (instance->config_.on_disconnected) {
+
+    const bool was_connected = instance->connected_.exchange(false, std::memory_order_acq_rel);
+    if (was_connected && instance->config_.on_disconnected) {
       instance->config_.on_disconnected(instance->config_.ctx);
     }
-    if (instance->config_.auto_reconnect) {
-      ESP_LOGI(TAG, "Auto-reconnecting...");
-      esp_wifi_connect();
+
+    if (instance->manual_disconnect_.load(std::memory_order_acquire) ||
+        instance->radio_sleeping_.load(std::memory_order_acquire)) {
+      if (was_connected) {
+        ESP_LOGI(TAG, "Disconnected from AP (%s=%u).", disconnect_reason_name(reason), reason);
+      }
+    } else if (instance->config_.auto_reconnect) {
+      instance->pending_disconnect_reason_.store(reason, std::memory_order_relaxed);
+      instance->pending_disconnect_was_connected_.store(was_connected, std::memory_order_relaxed);
+      instance->disconnect_pending_.store(true, std::memory_order_release);
+      if (instance->config_.loop) {
+        instance->config_.loop->push<&WifiSta::on_disconnected_loop>(instance);
+      } else {
+        if (was_connected || instance->retry_count_.load(std::memory_order_relaxed) == 0) {
+          ESP_LOGW(TAG, "%s (%s=%u); reconnecting.",
+                   was_connected ? "Disconnected from AP" : "Could not connect to AP",
+                   disconnect_reason_name(reason), reason);
+        }
+        esp_wifi_connect();
+      }
+    } else {
+      ESP_LOGW(TAG, "%s (%s=%u).",
+               was_connected ? "Disconnected from AP" : "Could not connect to AP",
+               disconnect_reason_name(reason), reason);
     }
   } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
     ip_event_got_ip_t* event = static_cast<ip_event_got_ip_t*>(event_data);
     ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+
+    instance->connected_.store(true, std::memory_order_release);
+    instance->disconnect_pending_.store(false, std::memory_order_release);
+    instance->radio_sleeping_.store(false, std::memory_order_release);
+    instance->retry_count_.store(0, std::memory_order_release);
+    instance->in_dormant_.store(false, std::memory_order_release);
+    instance->last_logged_reason_.store(0, std::memory_order_release);
+    instance->cancel_reconnect_timer();
 
     if (instance->config_.adaptive_tx_power) {
       instance->update_adaptive_tx_power();
@@ -325,6 +606,7 @@ void WifiSta::event_trampoline(void* arg, esp_event_base_t event_base, int32_t e
       // Provisioning is complete. Cleanly kill the DPP stack.
       esp_supp_dpp_stop_listen();
       esp_supp_dpp_deinit();
+      instance->provisioning_ = false;
     }
   }
 }
