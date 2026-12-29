@@ -56,7 +56,7 @@ struct WaveshareC6Lcd147 : detail::Defaults {
     static constexpr uint16_t WIDTH = 172;
     static constexpr uint16_t HEIGHT = 320;
     static constexpr uint16_t X_GAP = 34;  // The 172x320 Magic Offset
-    static constexpr lcd_rgb_element_order_t RGB_ELEMENT_ORDER = LCD_RGB_ELEMENT_ORDER_BGR;
+    static constexpr lcd_rgb_element_order_t RGB_ELEMENT_ORDER = LCD_RGB_ELEMENT_ORDER_RGB;
     static constexpr lcd_rgb_data_endian_t DATA_ENDIAN = LCD_RGB_DATA_ENDIAN_LITTLE;
     static constexpr bool INVERT_COLORS = true;
     static constexpr uint8_t BACKLIGHT_DEFAULT = 30;
