@@ -50,12 +50,17 @@ class LedStrip : public DefaultInstance<LedStrip> {
   EspResult<> refresh();
   EspResult<> clear();
 
+  uint32_t max_leds() const { return max_leds_; }
+  bool has_white() const { return has_white_; }
+
  private:
   led_strip_handle_t handle_ = nullptr;
+  uint32_t max_leds_ = 0;
+  bool has_white_ = false;
   bool auto_refresh_ = false;
 
-  explicit LedStrip(led_strip_handle_t handle, bool auto_refresh)
-      : handle_(handle), auto_refresh_(auto_refresh) {}
+  explicit LedStrip(led_strip_handle_t handle, uint32_t max_leds, bool has_white, bool auto_refresh)
+      : handle_(handle), max_leds_(max_leds), has_white_(has_white), auto_refresh_(auto_refresh) {}
 
   template <typename Func>
   EspResult<> helper(Func func);

@@ -8,16 +8,24 @@ namespace halpp {
 
 LedStrip::LedStrip(LedStrip&& other) noexcept {
   handle_ = other.handle_;
+  max_leds_ = other.max_leds_;
+  has_white_ = other.has_white_;
   auto_refresh_ = other.auto_refresh_;
   other.handle_ = nullptr;
+  other.max_leds_ = 0;
+  other.has_white_ = false;
 }
 
 LedStrip& LedStrip::operator=(LedStrip&& other) noexcept {
   if (this != &other) {
     reset();
     handle_ = other.handle_;
+    max_leds_ = other.max_leds_;
+    has_white_ = other.has_white_;
     auto_refresh_ = other.auto_refresh_;
     other.handle_ = nullptr;
+    other.max_leds_ = 0;
+    other.has_white_ = false;
   }
   return *this;
 }
@@ -44,7 +52,9 @@ EspResult<LedStrip> LedStrip::create_rmt(const RmtConfig& config) {
   // Ensure LEDs are off by default upon initialization
   EspError::check(led_strip_clear(handle)).log("LedStrip", "Ignoring clear() error");
 
-  return EspResult<LedStrip>::ok(LedStrip(handle, config.auto_refresh));
+  bool has_white = config.color_fmt.format.num_components == 4;
+  return EspResult<LedStrip>::ok(
+      LedStrip(handle, config.max_leds, has_white, config.auto_refresh));
 }
 
 EspResult<> LedStrip::init_default(const RmtConfig& config) {
