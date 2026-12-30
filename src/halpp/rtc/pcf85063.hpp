@@ -36,6 +36,9 @@ class Pcf85063A : public DefaultInstance<Pcf85063A> {
   EspResult<> clear_alarm_flag();
 
   EspResult<> set_alarm(const struct tm* time);
+  // Convenience: schedules an alarm `seconds` from the current RTC time (1..86399 s), clears any
+  // latched alarm flag, and enables the alarm interrupt on INT.
+  EspResult<> set_alarm_in_seconds(uint32_t seconds);
   EspResult<> read_alarm(struct tm* time);
 
  private:

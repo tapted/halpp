@@ -36,6 +36,17 @@ struct SharedDefaults {
   struct System {
     static constexpr gpio_num_t PIN_BOOT = GPIO_NUM_0;  // Boot mode control strapping pin
   };
+  struct Power {
+    static constexpr gpio_num_t PIN_VBAT_LATCH = GPIO_NUM_NC;   // Soft-power VBAT latch MOSFET
+    static constexpr bool VBAT_LATCH_ACTIVE_HIGH = true;
+    static constexpr gpio_num_t PIN_PWR_BUTTON = GPIO_NUM_NC;   // Dedicated power button input
+    static constexpr bool PWR_BUTTON_ACTIVE_LOW = true;
+    static constexpr gpio_num_t PIN_EPD_POWER = GPIO_NUM_NC;    // Switchable e-Paper 3V3 rail
+    static constexpr bool EPD_POWER_ACTIVE_LOW = true;
+    static constexpr gpio_num_t PIN_AUDIO_POWER = GPIO_NUM_NC;  // Switchable audio 3V3/PAVCC rail
+    static constexpr bool AUDIO_POWER_ACTIVE_LOW = true;
+    static constexpr gpio_num_t PIN_RTC_INT = GPIO_NUM_NC;      // External RTC alarm interrupt pin
+  };
   struct SpiBus {
     static constexpr spi_host_device_t SPI_HOST = SPI2_HOST;
     static constexpr uint32_t SPI_CLK_WRITE_HZ = 80 * 1000 * 1000;  // 80MHz for write
@@ -88,6 +99,10 @@ struct SharedDefaults {
     static constexpr gpio_num_t PIN_TEARING_EFFECT = GPIO_NUM_NC;  // Tearing Effect (TE)
     static constexpr gpio_num_t PIN_DATA_COMMAND = GPIO_NUM_NC;    // Data/Command (DC)
     static constexpr gpio_num_t PIN_RESET = GPIO_NUM_NC;           // Reset (RST)
+    static constexpr gpio_num_t PIN_BUSY = GPIO_NUM_NC;            // e-Paper BUSY status pin
+    static constexpr bool BUSY_ACTIVE_LOW = true;                  // true = LOW while panel is busy
+    static constexpr gpio_num_t PIN_POWER_ENABLE = GPIO_NUM_NC;    // Optional panel power rail MOSFET
+    static constexpr bool POWER_ENABLE_ACTIVE_LOW = true;          // true = LOW enables panel power
     static constexpr uint32_t PIN_MASK_RESET = 0;                  // EXIO reset pin bitmask
     static constexpr gpio_num_t PIN_BACKLIGHT_PWM = GPIO_NUM_NC;   // Backlight PWM control
 
@@ -140,6 +155,7 @@ struct SharedDefaults {
   struct lvgl {
     static constexpr bool DOUBLE_BUFFERED = true;   // Use two buffers for LVGL rendering
     static constexpr uint32_t BUFFER_FRACTION = 1;  // Buffer size = screen_pixels / buffer_fraction
+    static constexpr bool USE_PSRAM_BUFFER = false;  // Allocate LVGL draw buffer in PSRAM (e-Paper)
 
     // Emulates LV_COLOR_FORMAT_RGB565_SWAPPED when flushing the display by swapping bytes.
     static constexpr bool USE_RGB565_SWAPPED = false;
@@ -155,7 +171,13 @@ struct SharedDefaults {
     static constexpr ledc_timer_t LEDC_TIMER = LEDC_TIMER_1;
   };
   struct IndicatorLed {
-    static constexpr gpio_num_t PIN_RGB = GPIO_NUM_NC;  // RGB output for indicator LED
+    static constexpr gpio_num_t PIN_RGB = GPIO_NUM_NC;         // Addressable RGB LED strip data pin
+    static constexpr gpio_num_t PIN_STATUS_LED = GPIO_NUM_NC;  // Single-color GPIO status LED
+    static constexpr bool STATUS_LED_ACTIVE_LOW = true;
+  };
+  struct Sensors {
+    static constexpr uint8_t SHTC3_I2C_ADDRESS = 0x70;    // Sensirion SHTC3 fixed 7-bit address
+    static constexpr float SHTC3_TEMP_OFFSET_C = 0.0f;    // Optional PCB self-heating offset (°C)
   };
   struct Knob {
     static constexpr gpio_num_t PIN_A = GPIO_NUM_NC;  // CW / right pulse (bidirectional switch)

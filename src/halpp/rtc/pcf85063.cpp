@@ -38,8 +38,9 @@ static constexpr uint8_t RTC_CTRL_1_SR = 0x10;
 static constexpr uint8_t RTC_CTRL_1_CAP_SEL = 0x01;  // 0=7pF, 1=12.5pF
 
 // Control register 2 bits
-static constexpr uint8_t RTC_CTRL_2_AIE = 0x80;  // Alarm interrupt enable
-static constexpr uint8_t RTC_CTRL_2_AF = 0x40;   // Alarm flag
+static constexpr uint8_t RTC_CTRL_2_AIE = 0x80;      // Alarm interrupt enable
+static constexpr uint8_t RTC_CTRL_2_AF = 0x40;       // Alarm flag
+static constexpr uint8_t RTC_CTRL_2_COF_OFF = 0x07;  // Disable CLKOUT (Hi-Z) to save power
 
 static constexpr uint8_t RTC_ALARM = 0x80;
 static constexpr uint16_t YEAR_OFFSET = 1970;
@@ -70,6 +71,14 @@ EspResult<> Pcf85063A::begin() {
   // Configure RTC: Normal mode, RTC run, no reset, 24hr format, 12.5pF capacitance
   auto result = i2c_dev_.write_reg(RTC_CTRL_1_ADDR, RTC_CTRL_1_CAP_SEL);
   if (!result) return result.log_error(TAG, "Failed write: RTC_CTRL_1_CAP_SEL");
+
+  // Disable unused CLKOUT output buffer (COF=111) while preserving AIE/AF flags.
+  if (auto ctrl2 = i2c_dev_.read_reg(RTC_CTRL_2_ADDR)) {
+    const uint8_t next = static_cast<uint8_t>(*ctrl2 | RTC_CTRL_2_COF_OFF);
+    if (next != *ctrl2) {
+      i2c_dev_.write_reg(RTC_CTRL_2_ADDR, next).log_error(TAG, "Failed write: disable CLKOUT");
+    }
+  }
 
   ESP_LOGI(TAG, "RTC initialized");
   return ESP_OK;
@@ -172,12 +181,13 @@ time_t Pcf85063A::read_unix_seconds() {
 }
 
 EspResult<> Pcf85063A::enable_alarm() {
-  return i2c_dev_.write_reg(RTC_CTRL_2_ADDR, RTC_CTRL_2_AIE)
+  return i2c_dev_.write_reg(RTC_CTRL_2_ADDR, RTC_CTRL_2_AIE | RTC_CTRL_2_COF_OFF)
       .log_error(TAG, "Failed write: enable_alarm");
 }
 
 EspResult<> Pcf85063A::disable_alarm() {
-  return i2c_dev_.write_reg(RTC_CTRL_2_ADDR, 0).log_error(TAG, "Failed write: disable_alarm");
+  return i2c_dev_.write_reg(RTC_CTRL_2_ADDR, RTC_CTRL_2_COF_OFF)
+      .log_error(TAG, "Failed write: disable_alarm");
 }
 
 EspResult<> Pcf85063A::get_alarm_flag(bool* flag) {
@@ -208,6 +218,26 @@ EspResult<> Pcf85063A::set_alarm(const struct tm* time) {
       RTC_ALARM   // Disable weekday alarm
   };
   return i2c_dev_.write_reg(RTC_SECOND_ALARM, buf).log_error(TAG, "Failed write: set_alarm");
+}
+
+EspResult<> Pcf85063A::set_alarm_in_seconds(uint32_t seconds) {
+  if (seconds == 0 || seconds >= 86400) return ESP_ERR_INVALID_ARG;
+
+  struct tm now {};
+  if (EspError err = read_datetime(&now)) return err;
+
+  uint32_t total_sec = static_cast<uint32_t>(now.tm_hour) * 3600U +
+                       static_cast<uint32_t>(now.tm_min) * 60U +
+                       static_cast<uint32_t>(now.tm_sec) + seconds;
+  total_sec %= 86400U;
+
+  struct tm target {};
+  target.tm_hour = static_cast<int>(total_sec / 3600U);
+  target.tm_min = static_cast<int>((total_sec % 3600U) / 60U);
+  target.tm_sec = static_cast<int>(total_sec % 60U);
+
+  if (EspError err = set_alarm(&target)) return err;
+  return enable_alarm();
 }
 
 EspResult<> Pcf85063A::read_alarm(struct tm* time) {

@@ -24,6 +24,11 @@ struct Defaults {
     static constexpr bool IS_LRA = false;
   };
 
+  struct Sensors {
+    static constexpr uint8_t SHTC3_I2C_ADDRESS = 0x70;
+    static constexpr float SHTC3_TEMP_OFFSET_C = 0.0f;
+  };
+
   struct Audio {
     static constexpr uint8_t DEFAULT_VOLUME = 70;
     static constexpr uint32_t SAMPLE_RATE = 16000;

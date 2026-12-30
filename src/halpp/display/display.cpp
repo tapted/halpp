@@ -200,6 +200,16 @@ void DisplayBase::notify() {
   lvgl_task.notify();
 }
 
+void Display::notify_flush_ready() {
+  if (lv_display_) {
+    if (next_flush_is_last_) {
+      is_flushing_.store(false, std::memory_order_release);
+      next_flush_is_last_ = false;
+    }
+    lv_display_flush_ready(lv_display_);
+  }
+}
+
 // static
 // --- LVGL 9 ISR Callback ---
 IRAM_ATTR bool Display::on_color_trans_done(esp_lcd_panel_io_handle_t /*panel_io*/,
@@ -207,7 +217,7 @@ IRAM_ATTR bool Display::on_color_trans_done(esp_lcd_panel_io_handle_t /*panel_io
                                             void* user_ctx) {
   Display* display = static_cast<Display*>(user_ctx);
   if (!display) return false;
-  if (display->lv_display_) {
+  if (display->lv_display_ && display->is_flushing_.load(std::memory_order_acquire)) {
     lv_display_flush_ready(display->lv_display_);
     if (display->next_flush_is_last_) {
       display->is_flushing_.store(false, std::memory_order_release);
@@ -244,12 +254,14 @@ EspResult<> Display::init_lvgl(void (*on_screen_timer_tick_cb)()) {
       (pixels_per_screen + LVGLConfig::BUFFER_FRACTION - 1) / LVGLConfig::BUFFER_FRACTION;
   const size_t buffer_bytes = (buffer_pixels * config_.bits_per_pixel + 7) / 8 + LVGL_OVERHEAD;
 
-  // 2. Allocate DMA-capable memory
-  void* buf1 = heap_caps_aligned_alloc(32, buffer_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  // 2. Allocate LVGL draw buffer(s) (internal DMA RAM by default; optional PSRAM for e-Paper)
+  constexpr uint32_t alloc_caps =
+      LVGLConfig::USE_PSRAM_BUFFER ? MALLOC_CAP_SPIRAM : (MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  void* buf1 = heap_caps_aligned_alloc(32, buffer_bytes, alloc_caps);
   void* buf2 = nullptr;
 
   if (LVGLConfig::DOUBLE_BUFFERED) {
-    buf2 = heap_caps_aligned_alloc(32, buffer_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    buf2 = heap_caps_aligned_alloc(32, buffer_bytes, alloc_caps);
   }
 
   if (!buf1 || (LVGLConfig::DOUBLE_BUFFERED && !buf2)) {

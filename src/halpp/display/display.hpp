@@ -48,7 +48,7 @@ class Display : public DisplayBase {
   EspResult<> trigger_hardware_reset();
   void wait_for_hardware_ready();
 
-  bool is_initialized() const { return panel_handle_ != nullptr; }
+  virtual bool is_initialized() const { return panel_handle_ != nullptr; }
   bool is_lvgl_flushing() const { return is_flushing_.load(std::memory_order_acquire); }
   void ensure_flushed() { xSemaphoreTake(flush_sem_, portMAX_DELAY); }
   void begin_direct();
@@ -56,7 +56,7 @@ class Display : public DisplayBase {
 
   EspResult<> init_lvgl(void (*on_screen_timer_tick)() = nullptr);
   // Synchronously renders dirty LVGL areas and waits for the final DMA chunk to hit panel GRAM.
-  void refresh_now();
+  virtual void refresh_now();
   lv_display_t* get_lv_display() const { return lv_display_; }
   esp_lcd_panel_io_handle_t get_io_handle() const { return config_.io_handle; }
   esp_lcd_panel_handle_t get_panel_handle() const { return panel_handle_; }
@@ -65,10 +65,10 @@ class Display : public DisplayBase {
   uint16_t height() const { return config_.height; }
 
   // --- Universal Drawing Primitives ---
-  EspResult<> reset();
+  virtual EspResult<> reset();
   EspResult<> set_display_state(bool on);
   EspResult<> set_idle_mode(bool idle);
-  EspResult<> set_sleep(bool sleep);
+  virtual EspResult<> set_sleep(bool sleep);
   EspResult<> invert(bool inverted);
   EspResult<> mirror(bool mirror_x, bool mirror_y);
   EspResult<> swap_xy(bool swap);
@@ -104,6 +104,10 @@ class Display : public DisplayBase {
  protected:
   constexpr Display() = default;
   explicit Display(Config config) : config_(config) {}
+
+  // Signals LVGL flush completion from synchronous RAM-buffered subclasses (e.g. e-Paper).
+  void notify_flush_ready();
+  SemaphoreHandle_t flush_sem() const { return flush_sem_; }
 
   Config config_;
   esp_lcd_panel_handle_t panel_handle_ = nullptr;
