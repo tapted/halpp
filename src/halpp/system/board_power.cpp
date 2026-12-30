@@ -56,7 +56,9 @@ void BoardPower::latch_vbat() {
   if constexpr (config::Power::PIN_VBAT_LATCH != GPIO_NUM_NC) {
     constexpr int active_level = config::Power::VBAT_LATCH_ACTIVE_HIGH ? 1 : 0;
     configure_output_level(config::Power::PIN_VBAT_LATCH, active_level);
-    ESP_LOGI(TAG, "Latched VBAT on GPIO %d (level=%d)",
+    // Hold immediately so automatic light sleep (sleep_gpio isolation) cannot float VBAT_LATCH.
+    gpio_hold_en(config::Power::PIN_VBAT_LATCH);
+    ESP_LOGI(TAG, "Latched VBAT on GPIO %d (level=%d, held)",
              static_cast<int>(config::Power::PIN_VBAT_LATCH), active_level);
   }
 }
@@ -66,6 +68,11 @@ void BoardPower::set_epd_power(bool on) {
     const int level = on ? (config::Power::EPD_POWER_ACTIVE_LOW ? 0 : 1)
                          : (config::Power::EPD_POWER_ACTIVE_LOW ? 1 : 0);
     configure_output_level(config::Power::PIN_EPD_POWER, level);
+    // Hold while powered ON so automatic light sleep cannot float the MOSFET gate and drop 3V3
+    // mid-refresh; when OFF, configure_output_level() has already released hold.
+    if (on) {
+      gpio_hold_en(config::Power::PIN_EPD_POWER);
+    }
   }
 }
 
@@ -74,6 +81,9 @@ void BoardPower::set_audio_power(bool on) {
     const int level = on ? (config::Power::AUDIO_POWER_ACTIVE_LOW ? 0 : 1)
                          : (config::Power::AUDIO_POWER_ACTIVE_LOW ? 1 : 0);
     configure_output_level(config::Power::PIN_AUDIO_POWER, level);
+    if (on) {
+      gpio_hold_en(config::Power::PIN_AUDIO_POWER);
+    }
   }
 }
 

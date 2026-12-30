@@ -454,8 +454,7 @@ EspResult<> Jd79660::commit_async(EpdRefreshMode mode, bool force) {
   const uint32_t hash = framebuffer_hash();
   {
     std::lock_guard lock(commit_mtx_);
-    if (!force && !committing_ && !has_pending_ && has_committed_ &&
-        hash == last_committed_hash_) {
+    if (!force && !committing_ && !has_pending_ && has_committed_ && hash == last_committed_hash_) {
       ESP_LOGI(TAG, "Framebuffer unchanged (hash=0x%08lx); skipping e-Paper refresh",
                static_cast<unsigned long>(hash));
       last_commit_result_ = ESP_OK;
@@ -513,6 +512,9 @@ void Jd79660::release_spi_handles() {
 
 void Jd79660::park_pins_low() {
   busy_irq_.reset();
+  if constexpr (config::Display::PIN_RESET != GPIO_NUM_NC) {
+    gpio_hold_dis(config::Display::PIN_RESET);
+  }
   // Drive SPI and control lines LOW before cutting EPD3V3_EN so no pin back-powers the
   // JD79660AA through its ESD protection diodes.
   set_pin_output_level(config::SpiBus::PIN_SERIAL_CLOCK, 0);
@@ -552,8 +554,8 @@ EspResult<> Jd79660::power_on_panel() {
     busy_irq_.emplace(config::Display::PIN_BUSY);
     const gpio_int_type_t edge =
         config::Display::BUSY_ACTIVE_LOW ? GPIO_INTR_POSEDGE : GPIO_INTR_NEGEDGE;
-    if (EspError err = busy_irq_->attach({.intr = edge, .pull = GPIO_FLOATING},
-                                         &Jd79660::on_busy_irq, this)) {
+    if (EspError err =
+            busy_irq_->attach({.intr = edge, .pull = GPIO_FLOATING}, &Jd79660::on_busy_irq, this)) {
       busy_irq_.reset();
       err.log(TAG, "Failed to attach BUSY_N interrupt; falling back to polling");
     }
@@ -584,11 +586,14 @@ EspResult<> Jd79660::send_cmd_data(uint8_t cmd, const uint8_t* data, size_t len)
 
 EspResult<> Jd79660::hw_reset() {
   if constexpr (config::Display::PIN_RESET != GPIO_NUM_NC) {
+    gpio_hold_dis(config::Display::PIN_RESET);
     gpio_set_level(config::Display::PIN_RESET, 1);
     vTaskDelay(pdMS_TO_TICKS(50) + 1);
     gpio_set_level(config::Display::PIN_RESET, 0);
     vTaskDelay(pdMS_TO_TICKS(20) + 1);
     gpio_set_level(config::Display::PIN_RESET, 1);
+    // Hold RST HIGH across automatic light sleep during the 12-20 s refresh.
+    gpio_hold_en(config::Display::PIN_RESET);
     vTaskDelay(pdMS_TO_TICKS(50) + 1);
   }
   return ESP_OK;
@@ -606,105 +611,110 @@ EspResult<> Jd79660::wait_busy(uint32_t timeout_ms) {
 
   const int64_t deadline_us = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
   while (!is_panel_idle()) {
-    if (esp_timer_get_time() >= deadline_us) {
-      ESP_LOGE(TAG, "Timed out waiting for BUSY_N after %lu ms",
-               static_cast<unsigned long>(timeout_ms));
-      return ESP_ERR_TIMEOUT;
+      const int64_t remaining_us = deadline_us - esp_timer_get_time();
+      if (remaining_us <= 0) {
+        ESP_LOGE(TAG, "Timed out waiting for BUSY_N after %lu ms",
+                 static_cast<unsigned long>(timeout_ms));
+        return ESP_ERR_TIMEOUT;
+      }
+      const uint32_t slice_ms =
+          static_cast<uint32_t>(std::min<int64_t>(remaining_us / 1000LL, 500LL));
+      const TickType_t wait_ticks = std::max<TickType_t>(1, pdMS_TO_TICKS(slice_ms));
+      if (busy_sem_ && busy_irq_) {
+        xSemaphoreTake(busy_sem_, wait_ticks);
+      } else {
+        vTaskDelay(wait_ticks);
+      }
     }
-    if (busy_sem_ && busy_irq_) {
-      xSemaphoreTake(busy_sem_, pdMS_TO_TICKS(200));
-    } else {
-      vTaskDelay(pdMS_TO_TICKS(20) + 1);
-    }
+    return ESP_OK;
   }
-  return ESP_OK;
-}
 
-EspResult<> Jd79660::init_controller(EpdRefreshMode mode) {
-  if (EspError err = hw_reset()) return err;
+  EspResult<> Jd79660::init_controller(EpdRefreshMode mode) {
+    if (EspError err = hw_reset()) return err;
 
-  const uint8_t reg_4d[] = {0x78};
-  const uint8_t reg_psr[] = {0x0F, 0x29};
-  const uint8_t reg_btst[] = {0x0D, 0x12, 0x30, 0x20, 0x19, 0x2A, 0x22};
-  const uint8_t reg_cdi[] = {0x37};
-  const uint8_t reg_tres[] = {
-      static_cast<uint8_t>(config_.width >> 8),
-      static_cast<uint8_t>(config_.width & 0xFF),
-      static_cast<uint8_t>(config_.height >> 8),
-      static_cast<uint8_t>(config_.height & 0xFF),
-  };
-  const uint8_t reg_e9[] = {0x01};
-  const uint8_t reg_pll[] = {0x08};
+    const uint8_t reg_4d[] = {0x78};
+    const uint8_t reg_psr[] = {0x0F, 0x29};
+    const uint8_t reg_btst[] = {0x0D, 0x12, 0x30, 0x20, 0x19, 0x2A, 0x22};
+    const uint8_t reg_cdi[] = {0x37};
+    const uint8_t reg_tres[] = {
+        static_cast<uint8_t>(config_.width >> 8),
+        static_cast<uint8_t>(config_.width & 0xFF),
+        static_cast<uint8_t>(config_.height >> 8),
+        static_cast<uint8_t>(config_.height & 0xFF),
+    };
+    const uint8_t reg_e9[] = {0x01};
+    const uint8_t reg_pll[] = {0x08};
 
-  if (EspError err = send_cmd_data(0x4D, reg_4d, sizeof(reg_4d))) return err;
-  if (EspError err = send_cmd_data(0x00, reg_psr, sizeof(reg_psr))) return err;
-  if (EspError err = send_cmd_data(0x06, reg_btst, sizeof(reg_btst))) return err;
-  if (EspError err = send_cmd_data(0x50, reg_cdi, sizeof(reg_cdi))) return err;
-  if (EspError err = send_cmd_data(0x61, reg_tres, sizeof(reg_tres))) return err;
-  if (EspError err = send_cmd_data(0xE9, reg_e9, sizeof(reg_e9))) return err;
-  if (EspError err = send_cmd_data(0x30, reg_pll, sizeof(reg_pll))) return err;
+    if (EspError err = send_cmd_data(0x4D, reg_4d, sizeof(reg_4d))) return err;
+    if (EspError err = send_cmd_data(0x00, reg_psr, sizeof(reg_psr))) return err;
+    if (EspError err = send_cmd_data(0x06, reg_btst, sizeof(reg_btst))) return err;
+    if (EspError err = send_cmd_data(0x50, reg_cdi, sizeof(reg_cdi))) return err;
+    if (EspError err = send_cmd_data(0x61, reg_tres, sizeof(reg_tres))) return err;
+    if (EspError err = send_cmd_data(0xE9, reg_e9, sizeof(reg_e9))) return err;
+    if (EspError err = send_cmd_data(0x30, reg_pll, sizeof(reg_pll))) return err;
 
-  // Power ON (PON) and wait for booster ready.
-  if (EspError err = send_cmd(0x04)) return err;
-  if (EspError err = wait_busy(5000)) return err;
-
-  if (mode == EpdRefreshMode::Fast) {
-    const uint8_t reg_e0[] = {0x02};
-    const uint8_t reg_e6[] = {0x5D};
-    const uint8_t reg_a5[] = {0x00};
-    if (EspError err = send_cmd_data(0xE0, reg_e0, sizeof(reg_e0))) return err;
-    if (EspError err = send_cmd_data(0xE6, reg_e6, sizeof(reg_e6))) return err;
-    if (EspError err = send_cmd_data(0xA5, reg_a5, sizeof(reg_a5))) return err;
+    // Power ON (PON) and wait for booster ready.
+    if (EspError err = send_cmd(0x04)) return err;
     if (EspError err = wait_busy(5000)) return err;
-  }
 
-  return ESP_OK;
-}
-
-EspResult<> Jd79660::commit_buffer_blocking(std::span<const uint8_t> fb, EpdRefreshMode mode) {
-  const int64_t t_start = esp_timer_get_time();
-  const uint32_t hash = hash_buffer(fb);
-  ESP_LOGI(TAG, "Starting e-Paper commit (mode=%s, %u bytes)...",
-           mode == EpdRefreshMode::Fast ? "Fast" : "Standard", static_cast<unsigned>(fb.size()));
-
-  struct RailGuard {
-    Jd79660* self;
-    ~RailGuard() { self->power_off_panel(); }
-  } rail_guard{this};
-
-  if (EspError err = power_on_panel()) return err;
-  if (EspError err = init_controller(mode)) return err;
-
-  // Stream the full 2-bpp framebuffer via SPI DMA (0x10 = Data Start Transmission).
-  if (SemaphoreHandle_t sem = flush_sem()) {
-    xSemaphoreTake(sem, 0);
-  }
-  if (EspError err = esp_lcd_panel_io_tx_color(config_.io_handle, 0x10, fb.data(), fb.size())) {
-    return err.log(TAG, "SPI framebuffer DMA transfer failed");
-  }
-  if (SemaphoreHandle_t sem = flush_sem()) {
-    if (xSemaphoreTake(sem, pdMS_TO_TICKS(1000)) != pdTRUE) {
-      ESP_LOGE(TAG, "Timed out waiting for SPI DMA completion");
-      return ESP_ERR_TIMEOUT;
+    if (mode == EpdRefreshMode::Fast) {
+      const uint8_t reg_e0[] = {0x02};
+      const uint8_t reg_e6[] = {0x5D};
+      const uint8_t reg_a5[] = {0x00};
+      if (EspError err = send_cmd_data(0xE0, reg_e0, sizeof(reg_e0))) return err;
+      if (EspError err = send_cmd_data(0xE6, reg_e6, sizeof(reg_e6))) return err;
+      if (EspError err = send_cmd_data(0xA5, reg_a5, sizeof(reg_a5))) return err;
+      if (EspError err = wait_busy(5000)) return err;
     }
+
+    return ESP_OK;
   }
 
-  // Display Refresh (DRF) — takes ~12-17 s (Fast) or ~20 s (Standard); waits ticklessly on BUSY_N.
-  const uint8_t zero = 0x00;
-  if (EspError err = send_cmd_data(0x12, &zero, 1)) return err;
-  if (EspError err = wait_busy(35000)) return err;
+  EspResult<> Jd79660::commit_buffer_blocking(std::span<const uint8_t> fb, EpdRefreshMode mode) {
+    const int64_t t_start = esp_timer_get_time();
+    const uint32_t hash = hash_buffer(fb);
+    ESP_LOGI(TAG, "Starting e-Paper commit (mode=%s, %u bytes)...",
+             mode == EpdRefreshMode::Fast ? "Fast" : "Standard", static_cast<unsigned>(fb.size()));
 
-  // Power OFF (POF) + Deep Sleep (DSLP) before rail_guard isolates pins and cuts EPD3V3_EN.
-  if (EspError err = send_cmd_data(0x02, &zero, 1)) return err;
-  wait_busy(5000).log_error(TAG, "POF busy wait timed out");
+    struct RailGuard {
+      Jd79660* self;
+      ~RailGuard() { self->power_off_panel(); }
+    } rail_guard{this};
 
-  const uint8_t dslp_check = 0xA5;
-  send_cmd_data(0x07, &dslp_check, 1).log_error(TAG, "DSLP command failed");
+    if (EspError err = power_on_panel()) return err;
+    if (EspError err = init_controller(mode)) return err;
 
-  const int64_t elapsed_ms = (esp_timer_get_time() - t_start) / 1000LL;
-  ESP_LOGI(TAG, "e-Paper commit complete in %lld ms (hash=0x%08lx)", elapsed_ms,
-           static_cast<unsigned long>(hash));
-  return ESP_OK;
-}
+    // Stream the full 2-bpp framebuffer via SPI DMA (0x10 = Data Start Transmission).
+    if (SemaphoreHandle_t sem = flush_sem()) {
+      xSemaphoreTake(sem, 0);
+    }
+    if (EspError err = esp_lcd_panel_io_tx_color(config_.io_handle, 0x10, fb.data(), fb.size())) {
+      return err.log(TAG, "SPI framebuffer DMA transfer failed");
+    }
+    if (SemaphoreHandle_t sem = flush_sem()) {
+      if (xSemaphoreTake(sem, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ESP_LOGE(TAG, "Timed out waiting for SPI DMA completion");
+        return ESP_ERR_TIMEOUT;
+      }
+    }
+
+    // Display Refresh (DRF) — takes ~12-17 s (Fast) or ~20 s (Standard); waits ticklessly on
+    // BUSY_N.
+    const uint8_t zero = 0x00;
+    if (EspError err = send_cmd_data(0x12, &zero, 1)) return err;
+    if (EspError err = wait_busy(35000)) return err;
+
+    // Power OFF (POF) + Deep Sleep (DSLP) before rail_guard isolates pins and cuts EPD3V3_EN.
+    if (EspError err = send_cmd_data(0x02, &zero, 1)) return err;
+    wait_busy(5000).log_error(TAG, "POF busy wait timed out");
+
+    const uint8_t dslp_check = 0xA5;
+    send_cmd_data(0x07, &dslp_check, 1).log_error(TAG, "DSLP command failed");
+
+    const int64_t elapsed_ms = (esp_timer_get_time() - t_start) / 1000LL;
+    ESP_LOGI(TAG, "e-Paper commit complete in %lld ms (hash=0x%08lx)", elapsed_ms,
+             static_cast<unsigned long>(hash));
+    return ESP_OK;
+  }
 
 }  // namespace halpp
