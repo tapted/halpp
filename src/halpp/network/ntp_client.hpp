@@ -20,6 +20,7 @@ struct NtpConfig {
   using SyncCallback = void (*)(struct timeval* tv, void* ctx);
 
   const char* server = "pool.ntp.org";
+  const char* fallback_server = "time.cloudflare.com";
   bool server_from_dhcp =
 #ifdef CONFIG_LWIP_DHCP_GET_NTP_SRV
       true;

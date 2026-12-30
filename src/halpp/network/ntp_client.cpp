@@ -52,6 +52,33 @@ EspResult<> NtpClient::start_internal(const Config& config, NtpClient* owner) {
   sntp_cfg.server_from_dhcp = config.server_from_dhcp;
   sntp_cfg.sync_cb = &NtpClient::sntp_sync_trampoline;
 
+  // Populate fallback servers and preserve them after DHCP Option 42 overwrites slot 0.
+  size_t server_count = 0;
+  if (config.server) {
+    sntp_cfg.servers[server_count++] = config.server;
+  }
+#if CONFIG_LWIP_SNTP_MAX_SERVERS >= 2
+  if (config.server_from_dhcp) {
+    // Reserve slot 0 for DHCP Option 42; restore static servers starting at slot 1 on GOT_IP.
+    constexpr size_t kStaticSlots = CONFIG_LWIP_SNTP_MAX_SERVERS - 1;
+    if (config.fallback_server && server_count < kStaticSlots) {
+      sntp_cfg.servers[server_count++] = config.fallback_server;
+    }
+    sntp_cfg.renew_servers_after_new_IP = (server_count > 0);
+    sntp_cfg.index_of_first_server = 1;
+  } else if (config.fallback_server && server_count < CONFIG_LWIP_SNTP_MAX_SERVERS) {
+    sntp_cfg.servers[server_count++] = config.fallback_server;
+  }
+#else
+  if (config.server_from_dhcp) {
+    ESP_LOGW(TAG,
+             "CONFIG_LWIP_SNTP_MAX_SERVERS=1 with server_from_dhcp=true: DHCP Option 42 will "
+             "overwrite '%s' with no fallback; set CONFIG_LWIP_SNTP_MAX_SERVERS>=2",
+             config.server ? config.server : "");
+  }
+#endif
+  sntp_cfg.num_of_servers = server_count;
+
   s_state.generation.fetch_add(1, std::memory_order_acq_rel);
   s_state.owner = owner;
   s_state.on_sync = config.on_sync;
@@ -171,6 +198,7 @@ EspResult<> NtpClient::init(const Config& config) {
 void NtpClient::start() {
   if (initialized_) {
     esp_netif_sntp_start();
+    log_servers();
     schedule_timeout();
   }
 }
