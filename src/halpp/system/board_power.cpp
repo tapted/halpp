@@ -207,6 +207,10 @@ void BoardPower::enter_deep_sleep(const DeepSleepConfig& cfg) {
     }
   }
 
+  // Clear any wakeup sources left armed by automatic light sleep (e.g., FreeRTOS tickless idle
+  // arms ESP_SLEEP_WAKEUP_TIMER for the next tick/timer) before configuring deep-sleep wakeups.
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+
 #if SOC_PM_SUPPORT_EXT1_WAKEUP
   uint64_t ext1_mask = 0;
   auto add_wake_pin = [&](gpio_num_t pin, bool enabled) {
