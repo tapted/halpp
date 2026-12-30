@@ -6,18 +6,27 @@
  *
  * Integrates with halpp::Display and LVGL v9:
  *   - LVGL renders into an RGB565 buffer; draw_bitmap() quantizes/dithers into an internal
- *     2-bpp packed framebuffer (4 pixels/byte, MSB-first, 10 KB for 200x200) and signals LVGL
- *     immediately without stalling on SPI or the 12-20 s physical refresh.
- *   - commit() (or Display::refresh_now()) handles the full low-power panel cycle:
+ *     2-bpp packed staging framebuffer (4 pixels/byte, MSB-first, 10 KB for 200x200) and signals
+ *     LVGL immediately without stalling on SPI or the 12-20 s physical refresh.
+ *   - Physical panel refreshes run on a dedicated low-priority FreeRTOS worker task (`epd_commit`)
+ *     that snapshots the latest frame into a private 10 KB DMA buffer and executes the full
+ *     power-gated cycle without blocking main_loop or holding Display::Guard:
  *     EPD3V3_EN ON -> SPI init -> HW reset -> JD79660 init -> DMA transfer -> DRF (tickless
  *     BUSY_N interrupt wait) -> POF -> DSLP -> isolate SPI/control pins -> EPD3V3_EN OFF.
+ *   - Multiple rapid updates while a refresh is in flight automatically coalesce into the newest
+ *     pending frame. The last committed framebuffer hash is persisted in RTC_DATA_ATTR across
+ *     deep sleep so unchanged screens skip redundant physical refreshes.
  */
 
 #include <cstddef>
 #include <cstdint>
 #include <freertos/FreeRTOS.h>
+#include <freertos/event_groups.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <mutex>
 #include <optional>
+#include <span>
 
 #include "espbase/esp_result.hpp"
 #include "espbase/gpio.hpp"
@@ -35,7 +44,7 @@ enum class EpdColor : uint8_t {
 
 enum class EpdRefreshMode : uint8_t {
   Standard = 0,  // Full waveform (~20 s at 23 C), best color saturation
-  Fast = 1,      // Fast waveform (~12 s at 23 C) via 0xE0/0xE6/0xA5
+  Fast = 1,      // Fast waveform (~12-17 s at 23 C) via 0xE0/0xE6/0xA5
 };
 
 enum class EpdDitherMode : uint8_t {
@@ -53,22 +62,36 @@ class Jd79660 : public Display {
   EspResult<> reset() override;
   EspResult<> set_sleep(bool sleep) override;
 
-  // Renders any dirty LVGL areas into the 2-bpp RAM framebuffer and commits to the physical
-  // e-Paper if pixels changed since the last commit.
+  // Renders dirty LVGL areas into the staging framebuffer, submits to the commit worker, and
+  // blocks until the physical refresh (if pixels changed) finishes.
   void refresh_now() override;
 
-  // Quantizes an RGB565 rectangle from LVGL into the 2-bpp RAM framebuffer (does not touch SPI).
+  // Renders dirty LVGL areas into the staging framebuffer and submits an asynchronous commit
+  // on the background `epd_commit` worker task without blocking the caller (e.g. main_loop).
+  // If a refresh is already in flight, newer submissions coalesce into the latest frame.
+  EspResult<> refresh_async(bool force = false);
+  EspResult<> refresh_async(EpdRefreshMode mode, bool force = false);
+
+  // Blocks until any in-flight or pending asynchronous commit completes.
+  void wait_for_commit();
+  bool is_committing() const;
+
+  // Quantizes an RGB565 rectangle from LVGL into the 2-bpp staging framebuffer (no SPI I/O).
   EspResult<> draw_bitmap(int x_start, int y_start, int width, int height, const void* color_data,
                           uint32_t stride_bytes = 0) override;
 
-  // Direct 2-bpp framebuffer helpers (useful before LVGL or for test patterns).
+  // Direct 2-bpp staging framebuffer helpers (useful before LVGL or for test patterns).
   void fill_framebuffer(EpdColor color);
   void set_pixel(int x, int y, EpdColor color);
   uint32_t framebuffer_hash() const;
 
-  // Runs a full power-gated panel refresh with the current 2-bpp RAM framebuffer.
-  EspResult<> commit();
-  EspResult<> commit(EpdRefreshMode mode);
+  // Submits the current staging framebuffer and waits for completion.
+  EspResult<> commit(bool force = false);
+  EspResult<> commit(EpdRefreshMode mode, bool force = false);
+
+  // Non-blocking submission of the current staging framebuffer to the worker task.
+  EspResult<> commit_async(bool force = false);
+  EspResult<> commit_async(EpdRefreshMode mode, bool force = false);
 
   void set_refresh_mode(EpdRefreshMode mode) { refresh_mode_ = mode; }
   EpdRefreshMode refresh_mode() const { return refresh_mode_; }
@@ -80,6 +103,16 @@ class Jd79660 : public Display {
   static EpdColor quantize_rgb565(uint16_t rgb565);
 
  private:
+  static constexpr EventBits_t kIdleBit = (1U << 0);
+  static constexpr EventBits_t kStoppedBit = (1U << 1);
+
+  EspResult<> ensure_worker_started();
+  void stop_worker();
+  static void worker_entry(void* arg);
+  void worker_loop();
+
+  EspResult<> commit_buffer_blocking(std::span<const uint8_t> fb, EpdRefreshMode mode);
+
   EspResult<> power_on_panel();
   void power_off_panel();
   void release_spi_handles();
@@ -92,18 +125,38 @@ class Jd79660 : public Display {
   EspResult<> wait_busy(uint32_t timeout_ms = 35000);
   bool is_panel_idle() const;
 
+  static uint32_t hash_buffer(std::span<const uint8_t> buf);
   static void on_busy_irq(void* arg);
 
-  HeapBuffer<uint8_t, 32> framebuffer_;
+  // Triple 2-bpp buffers (10 KB each for 200x200):
+  //   staging_fb_ : written by LVGL / draw_bitmap() (PSRAM / default heap)
+  //   pending_fb_ : latest coalesced snapshot waiting for worker (PSRAM / default heap)
+  //   tx_fb_      : active DMA buffer streamed over SPI by worker (internal DMA SRAM)
+  HeapBuffer<uint8_t> staging_fb_;
+  HeapBuffer<uint8_t> pending_fb_;
+  HeapBuffer<uint8_t, 32> tx_fb_;
   size_t stride_bytes_ = 0;
+
   bool initialized_ = false;
   bool panel_powered_ = false;
-  bool dirty_ = false;
-  uint32_t last_committed_hash_ = 0;
-  bool has_committed_ = false;
 
   EpdRefreshMode refresh_mode_ = EpdRefreshMode::Standard;
   EpdDitherMode dither_mode_ = EpdDitherMode::Nearest;
+
+  mutable std::mutex commit_mtx_;
+  bool has_pending_ = false;
+  bool pending_force_ = false;
+  EpdRefreshMode pending_mode_ = EpdRefreshMode::Standard;
+  uint32_t pending_hash_ = 0;
+  bool committing_ = false;
+  bool worker_stop_ = false;
+  uint32_t last_committed_hash_ = 0;
+  bool has_committed_ = false;
+  EspResult<> last_commit_result_ = ESP_OK;
+
+  TaskHandle_t worker_task_ = nullptr;
+  SemaphoreHandle_t worker_sem_ = nullptr;
+  EventGroupHandle_t state_events_ = nullptr;
 
   SemaphoreHandle_t busy_sem_ = nullptr;
   std::optional<GpioIsr> busy_irq_;

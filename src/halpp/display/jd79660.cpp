@@ -5,6 +5,7 @@
 #include <cstring>
 #include <driver/gpio.h>
 #include <driver/spi_master.h>
+#include <esp_attr.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -17,6 +18,11 @@
 #include "halpp/system/board_power.hpp"
 
 static constexpr char TAG[] = "halpp::Jd79660";
+
+// Persists the last physically committed 2-bpp framebuffer hash across ESP32 deep sleep
+// (automatically zeroed on cold boot / chip reset so power-on always refreshes).
+static RTC_DATA_ATTR uint32_t s_rtc_committed_hash = 0;
+static RTC_DATA_ATTR bool s_rtc_has_committed = false;
 
 namespace halpp {
 namespace {
@@ -87,6 +93,16 @@ EpdColor Jd79660::quantize_rgb565(uint16_t rgb565) {
 }
 
 // static
+uint32_t Jd79660::hash_buffer(std::span<const uint8_t> buf) {
+  uint32_t hash = 2166136261U;
+  for (uint8_t b : buf) {
+    hash ^= b;
+    hash *= 16777619U;
+  }
+  return hash;
+}
+
+// static
 IRAM_ATTR void Jd79660::on_busy_irq(void* arg) {
   Jd79660* self = static_cast<Jd79660*>(arg);
   if (!self || !self->busy_sem_) return;
@@ -118,9 +134,12 @@ EspResult<> Jd79660::begin() {
   stride_bytes_ = (config_.width + 3U) / 4U;
   const size_t fb_bytes = stride_bytes_ * config_.height;
 
-  if (!framebuffer_.allocate(fb_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)) {
-    ESP_LOGE(TAG, "Failed to allocate %u-byte 2-bpp DMA framebuffer",
-             static_cast<unsigned>(fb_bytes));
+  constexpr uint32_t staging_caps =
+      config::lvgl::USE_PSRAM_BUFFER ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT;
+  if (!staging_fb_.allocate(fb_bytes, staging_caps) ||
+      !pending_fb_.allocate(fb_bytes, staging_caps) ||
+      !tx_fb_.allocate(fb_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)) {
+    ESP_LOGE(TAG, "Failed to allocate %u-byte 2-bpp framebuffers", static_cast<unsigned>(fb_bytes));
     return ESP_ERR_NO_MEM;
   }
   fill_framebuffer(EpdColor::White);
@@ -128,6 +147,26 @@ EspResult<> Jd79660::begin() {
   if (!busy_sem_) {
     busy_sem_ = xSemaphoreCreateBinary();
     if (!busy_sem_) return ESP_ERR_NO_MEM;
+  }
+  if (!worker_sem_) {
+    worker_sem_ = xSemaphoreCreateBinary();
+    if (!worker_sem_) return ESP_ERR_NO_MEM;
+  }
+  if (!state_events_) {
+    state_events_ = xEventGroupCreate();
+    if (!state_events_) return ESP_ERR_NO_MEM;
+    xEventGroupSetBits(state_events_, kIdleBit);
+  }
+
+  // Restore last physically committed frame hash across deep sleep.
+  {
+    std::lock_guard lock(commit_mtx_);
+    last_committed_hash_ = s_rtc_committed_hash;
+    has_committed_ = s_rtc_has_committed;
+    has_pending_ = false;
+    committing_ = false;
+    worker_stop_ = false;
+    last_commit_result_ = ESP_OK;
   }
 
   // Ensure direct-transfer semaphore exists for commit() DMA waits.
@@ -138,63 +177,169 @@ EspResult<> Jd79660::begin() {
   power_off_panel();
 
   initialized_ = true;
-  ESP_LOGI(TAG, "JD79660 initialized (%ux%u, %u B 2-bpp buffer, rail parked OFF)", config_.width,
-           config_.height, static_cast<unsigned>(fb_bytes));
+  ESP_LOGI(TAG, "JD79660 initialized (%ux%u, %u B 2-bpp, rtc_hash=%s 0x%08lx)", config_.width,
+           config_.height, static_cast<unsigned>(fb_bytes), has_committed_ ? "valid" : "none",
+           static_cast<unsigned long>(last_committed_hash_));
   return ESP_OK;
 }
 
+EspResult<> Jd79660::ensure_worker_started() {
+  if (worker_task_) return ESP_OK;
+  if (!worker_sem_ || !state_events_) return ESP_ERR_INVALID_STATE;
+
+  xEventGroupClearBits(state_events_, kStoppedBit);
+  xEventGroupSetBits(state_events_, kIdleBit);
+
+  BaseType_t ok = xTaskCreatePinnedToCore(&Jd79660::worker_entry, "epd_commit", 4096, this, 2,
+                                          &worker_task_, tskNO_AFFINITY);
+  if (ok != pdPASS) {
+    worker_task_ = nullptr;
+    ESP_LOGE(TAG, "Failed to create epd_commit worker task");
+    return ESP_ERR_NO_MEM;
+  }
+  return ESP_OK;
+}
+
+void Jd79660::stop_worker() {
+  if (!worker_task_) return;
+  {
+    std::lock_guard lock(commit_mtx_);
+    // Drop any unstarted pending frame, let an in-flight panel refresh finish POF+DSLP safely.
+    has_pending_ = false;
+    worker_stop_ = true;
+  }
+  if (worker_sem_) xSemaphoreGive(worker_sem_);
+  if (state_events_) {
+    xEventGroupWaitBits(state_events_, kStoppedBit, pdFALSE, pdTRUE, portMAX_DELAY);
+  }
+  worker_task_ = nullptr;
+}
+
+// static
+void Jd79660::worker_entry(void* arg) {
+  auto* self = static_cast<Jd79660*>(arg);
+  self->worker_loop();
+  if (self->state_events_) {
+    xEventGroupSetBits(self->state_events_, kIdleBit | kStoppedBit);
+  }
+  vTaskDelete(nullptr);
+}
+
+void Jd79660::worker_loop() {
+  for (;;) {
+    xSemaphoreTake(worker_sem_, portMAX_DELAY);
+    for (;;) {
+      EpdRefreshMode mode = EpdRefreshMode::Standard;
+      uint32_t hash = 0;
+      {
+        std::lock_guard lock(commit_mtx_);
+        if (worker_stop_) {
+          committing_ = false;
+          has_pending_ = false;
+          xEventGroupSetBits(state_events_, kIdleBit);
+          return;
+        }
+        if (!has_pending_) {
+          committing_ = false;
+          xEventGroupSetBits(state_events_, kIdleBit);
+          break;
+        }
+        const bool force = pending_force_;
+        mode = pending_mode_;
+        hash = pending_hash_;
+        has_pending_ = false;
+        pending_force_ = false;
+
+        if (!force && has_committed_ && hash == last_committed_hash_) {
+          ESP_LOGI(TAG, "Framebuffer unchanged (hash=0x%08lx); skipping e-Paper refresh",
+                   static_cast<unsigned long>(hash));
+          last_commit_result_ = ESP_OK;
+          continue;
+        }
+
+        std::memcpy(tx_fb_.data(), pending_fb_.data(), tx_fb_.size());
+        committing_ = true;
+      }
+
+      // Physical panel cycle runs completely outside commit_mtx_ and Display::Guard.
+      EspResult<> res = commit_buffer_blocking(tx_fb_.span(), mode);
+
+      {
+        std::lock_guard lock(commit_mtx_);
+        last_commit_result_ = res;
+        if (res) {
+          last_committed_hash_ = hash;
+          has_committed_ = true;
+          s_rtc_committed_hash = hash;
+          s_rtc_has_committed = true;
+        } else {
+          res.log_error(TAG, "e-Paper commit failed");
+        }
+        committing_ = false;
+        if (!has_pending_ && !worker_stop_) {
+          xEventGroupSetBits(state_events_, kIdleBit);
+          break;
+        }
+      }
+    }
+  }
+}
+
 EspResult<> Jd79660::reset() {
+  stop_worker();
   power_off_panel();
   busy_irq_.reset();
   if (busy_sem_) {
     vSemaphoreDelete(busy_sem_);
     busy_sem_ = nullptr;
   }
-  framebuffer_.reset();
+  if (worker_sem_) {
+    vSemaphoreDelete(worker_sem_);
+    worker_sem_ = nullptr;
+  }
+  if (state_events_) {
+    vEventGroupDelete(state_events_);
+    state_events_ = nullptr;
+  }
+  staging_fb_.reset();
+  pending_fb_.reset();
+  tx_fb_.reset();
   initialized_ = false;
-  dirty_ = false;
-  has_committed_ = false;
   return Display::reset();
 }
 
 EspResult<> Jd79660::set_sleep(bool sleep) {
   if (sleep) {
+    wait_for_commit();
     power_off_panel();
   }
   return ESP_OK;
 }
 
 void Jd79660::fill_framebuffer(EpdColor color) {
-  if (!framebuffer_) return;
+  if (!staging_fb_) return;
   const uint8_t c = static_cast<uint8_t>(color) & 0x03;
   const uint8_t packed = static_cast<uint8_t>((c << 6) | (c << 4) | (c << 2) | c);
-  std::memset(framebuffer_.data(), packed, framebuffer_.size());
-  dirty_ = true;
+  std::memset(staging_fb_.data(), packed, staging_fb_.size());
 }
 
 void Jd79660::set_pixel(int x, int y, EpdColor color) {
-  if (!framebuffer_ || x < 0 || y < 0 || x >= config_.width || y >= config_.height) return;
+  if (!staging_fb_ || x < 0 || y < 0 || x >= config_.width || y >= config_.height) return;
   const size_t byte_idx = static_cast<size_t>(y) * stride_bytes_ + static_cast<size_t>(x / 4);
   const uint8_t shift = static_cast<uint8_t>((3 - (x & 3)) * 2);
   const uint8_t c = static_cast<uint8_t>(color) & 0x03;
-  framebuffer_[byte_idx] =
-      static_cast<uint8_t>((framebuffer_[byte_idx] & ~(0x03U << shift)) | (c << shift));
-  dirty_ = true;
+  staging_fb_[byte_idx] =
+      static_cast<uint8_t>((staging_fb_[byte_idx] & ~(0x03U << shift)) | (c << shift));
 }
 
 uint32_t Jd79660::framebuffer_hash() const {
-  if (!framebuffer_) return 0;
-  uint32_t hash = 2166136261U;
-  for (uint8_t b : framebuffer_.span()) {
-    hash ^= b;
-    hash *= 16777619U;
-  }
-  return hash;
+  if (!staging_fb_) return 0;
+  return hash_buffer(staging_fb_.span());
 }
 
 EspResult<> Jd79660::draw_bitmap(int x_start, int y_start, int width, int height,
                                  const void* color_data, uint32_t stride_bytes) {
-  if (!initialized_ || !framebuffer_ || !color_data) {
+  if (!initialized_ || !staging_fb_ || !color_data) {
     notify_flush_ready();
     return ESP_ERR_INVALID_STATE;
   }
@@ -214,11 +359,10 @@ EspResult<> Jd79660::draw_bitmap(int x_start, int y_start, int width, int height
       }
     }
   } else {
-    // Floyd-Steinberg error diffusion using two rolling int16 RGB error rows (no PSRAM bounce).
+    // Floyd-Steinberg error diffusion using two rolling int16 RGB error rows.
     const size_t row_elems = static_cast<size_t>(width + 2) * 3U;
     HeapBuffer<int16_t> err_buf;
     if (!err_buf.allocate(row_elems * 2U, MALLOC_CAP_DEFAULT)) {
-      // Graceful fallback to nearest color if transient allocation fails.
       for (int row = 0; row < height; ++row) {
         const int dy = y_start + row;
         if (dy < 0 || dy >= config_.height) continue;
@@ -274,23 +418,85 @@ EspResult<> Jd79660::draw_bitmap(int x_start, int y_start, int width, int height
     }
   }
 
-  dirty_ = true;
   notify_flush_ready();
   return ESP_OK;
 }
 
-void Jd79660::refresh_now() {
+EspResult<> Jd79660::refresh_async(bool force) {
+  return refresh_async(refresh_mode_, force);
+}
+
+EspResult<> Jd79660::refresh_async(EpdRefreshMode mode, bool force) {
+  if (!initialized_) return ESP_ERR_INVALID_STATE;
   if (lv_display_) {
     Display::Guard lock;
     lv_refr_now(lv_display_);
   }
-  const uint32_t hash = framebuffer_hash();
-  if (!dirty_ && has_committed_ && hash == last_committed_hash_) {
-    ESP_LOGI(TAG, "Framebuffer unchanged (hash=0x%08lx); skipping e-Paper refresh",
-             static_cast<unsigned long>(hash));
+  return commit_async(mode, force);
+}
+
+void Jd79660::refresh_now() {
+  if (!initialized_) return;
+  if (EspError err = refresh_async(refresh_mode_, false)) {
+    err.log(TAG, "refresh_async failed");
     return;
   }
-  commit(refresh_mode_).log_error(TAG, "e-Paper commit failed");
+  wait_for_commit();
+}
+
+EspResult<> Jd79660::commit_async(bool force) {
+  return commit_async(refresh_mode_, force);
+}
+
+EspResult<> Jd79660::commit_async(EpdRefreshMode mode, bool force) {
+  if (!initialized_ || !staging_fb_ || !pending_fb_ || !tx_fb_) return ESP_ERR_INVALID_STATE;
+
+  const uint32_t hash = framebuffer_hash();
+  {
+    std::lock_guard lock(commit_mtx_);
+    if (!force && !committing_ && !has_pending_ && has_committed_ &&
+        hash == last_committed_hash_) {
+      ESP_LOGI(TAG, "Framebuffer unchanged (hash=0x%08lx); skipping e-Paper refresh",
+               static_cast<unsigned long>(hash));
+      last_commit_result_ = ESP_OK;
+      return ESP_OK;
+    }
+  }
+
+  if (EspError err = ensure_worker_started()) return err;
+
+  {
+    std::lock_guard lock(commit_mtx_);
+    std::memcpy(pending_fb_.data(), staging_fb_.data(), staging_fb_.size());
+    pending_mode_ = mode;
+    pending_hash_ = hash;
+    pending_force_ = pending_force_ || force;
+    has_pending_ = true;
+    xEventGroupClearBits(state_events_, kIdleBit);
+  }
+  xSemaphoreGive(worker_sem_);
+  return ESP_OK;
+}
+
+EspResult<> Jd79660::commit(bool force) {
+  return commit(refresh_mode_, force);
+}
+
+EspResult<> Jd79660::commit(EpdRefreshMode mode, bool force) {
+  if (EspError err = commit_async(mode, force)) return err;
+  wait_for_commit();
+  std::lock_guard lock(commit_mtx_);
+  return last_commit_result_;
+}
+
+void Jd79660::wait_for_commit() {
+  if (!state_events_) return;
+  xEventGroupWaitBits(state_events_, kIdleBit, pdFALSE, pdTRUE, portMAX_DELAY);
+}
+
+bool Jd79660::is_committing() const {
+  std::lock_guard lock(commit_mtx_);
+  return committing_ || has_pending_;
 }
 
 void Jd79660::release_spi_handles() {
@@ -326,7 +532,7 @@ EspResult<> Jd79660::power_on_panel() {
 
   if constexpr (config::Display::PIN_POWER_ENABLE != GPIO_NUM_NC) {
     BoardPower::set_epd_power(true);
-    vTaskDelay(pdMS_TO_TICKS(15));
+    vTaskDelay(pdMS_TO_TICKS(15) + 1);
   }
 
   if (!config_.io_handle) {
@@ -379,23 +585,23 @@ EspResult<> Jd79660::send_cmd_data(uint8_t cmd, const uint8_t* data, size_t len)
 EspResult<> Jd79660::hw_reset() {
   if constexpr (config::Display::PIN_RESET != GPIO_NUM_NC) {
     gpio_set_level(config::Display::PIN_RESET, 1);
-    vTaskDelay(pdMS_TO_TICKS(50));
+    vTaskDelay(pdMS_TO_TICKS(50) + 1);
     gpio_set_level(config::Display::PIN_RESET, 0);
-    vTaskDelay(pdMS_TO_TICKS(20));
+    vTaskDelay(pdMS_TO_TICKS(20) + 1);
     gpio_set_level(config::Display::PIN_RESET, 1);
-    vTaskDelay(pdMS_TO_TICKS(50));
+    vTaskDelay(pdMS_TO_TICKS(50) + 1);
   }
   return ESP_OK;
 }
 
 EspResult<> Jd79660::wait_busy(uint32_t timeout_ms) {
   if constexpr (config::Display::PIN_BUSY == GPIO_NUM_NC) {
-    vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(100) + 1);
     return ESP_OK;
   }
 
   // Give the controller a brief moment to assert BUSY_N after a command.
-  vTaskDelay(pdMS_TO_TICKS(20));
+  vTaskDelay(pdMS_TO_TICKS(20) + 1);
   if (busy_sem_) xSemaphoreTake(busy_sem_, 0);
 
   const int64_t deadline_us = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
@@ -408,7 +614,7 @@ EspResult<> Jd79660::wait_busy(uint32_t timeout_ms) {
     if (busy_sem_ && busy_irq_) {
       xSemaphoreTake(busy_sem_, pdMS_TO_TICKS(200));
     } else {
-      vTaskDelay(pdMS_TO_TICKS(20));
+      vTaskDelay(pdMS_TO_TICKS(20) + 1);
     }
   }
   return ESP_OK;
@@ -455,17 +661,11 @@ EspResult<> Jd79660::init_controller(EpdRefreshMode mode) {
   return ESP_OK;
 }
 
-EspResult<> Jd79660::commit() {
-  return commit(refresh_mode_);
-}
-
-EspResult<> Jd79660::commit(EpdRefreshMode mode) {
-  if (!initialized_ || !framebuffer_) return ESP_ERR_INVALID_STATE;
-
+EspResult<> Jd79660::commit_buffer_blocking(std::span<const uint8_t> fb, EpdRefreshMode mode) {
   const int64_t t_start = esp_timer_get_time();
+  const uint32_t hash = hash_buffer(fb);
   ESP_LOGI(TAG, "Starting e-Paper commit (mode=%s, %u bytes)...",
-           mode == EpdRefreshMode::Fast ? "Fast" : "Standard",
-           static_cast<unsigned>(framebuffer_.size()));
+           mode == EpdRefreshMode::Fast ? "Fast" : "Standard", static_cast<unsigned>(fb.size()));
 
   struct RailGuard {
     Jd79660* self;
@@ -479,8 +679,7 @@ EspResult<> Jd79660::commit(EpdRefreshMode mode) {
   if (SemaphoreHandle_t sem = flush_sem()) {
     xSemaphoreTake(sem, 0);
   }
-  if (EspError err = esp_lcd_panel_io_tx_color(config_.io_handle, 0x10, framebuffer_.data(),
-                                               framebuffer_.size())) {
+  if (EspError err = esp_lcd_panel_io_tx_color(config_.io_handle, 0x10, fb.data(), fb.size())) {
     return err.log(TAG, "SPI framebuffer DMA transfer failed");
   }
   if (SemaphoreHandle_t sem = flush_sem()) {
@@ -490,7 +689,7 @@ EspResult<> Jd79660::commit(EpdRefreshMode mode) {
     }
   }
 
-  // Display Refresh (DRF) — takes ~12 s (Fast) or ~20 s (Standard); waits ticklessly on BUSY_N.
+  // Display Refresh (DRF) — takes ~12-17 s (Fast) or ~20 s (Standard); waits ticklessly on BUSY_N.
   const uint8_t zero = 0x00;
   if (EspError err = send_cmd_data(0x12, &zero, 1)) return err;
   if (EspError err = wait_busy(35000)) return err;
@@ -502,13 +701,9 @@ EspResult<> Jd79660::commit(EpdRefreshMode mode) {
   const uint8_t dslp_check = 0xA5;
   send_cmd_data(0x07, &dslp_check, 1).log_error(TAG, "DSLP command failed");
 
-  last_committed_hash_ = framebuffer_hash();
-  has_committed_ = true;
-  dirty_ = false;
-
   const int64_t elapsed_ms = (esp_timer_get_time() - t_start) / 1000LL;
   ESP_LOGI(TAG, "e-Paper commit complete in %lld ms (hash=0x%08lx)", elapsed_ms,
-           static_cast<unsigned long>(last_committed_hash_));
+           static_cast<unsigned long>(hash));
   return ESP_OK;
 }
 
