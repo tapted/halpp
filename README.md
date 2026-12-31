@@ -11,7 +11,10 @@ The primary goal of `halpp` is to bring modern C++ paradigms to ESP32 embedded d
 * **RAII Resource Management:** Hardware handles (like I2C bus devices) are strictly managed by object lifecycles, ensuring proper initialization and automatic cleanup.
 * **Zero Overhead:** Leverages `constexpr`, template size deduction, and `string_view` to shift computational work to the compiler wherever possible.
 
-📚 **For a deep dive into the coding idioms, architectural rules, and contribution guidelines, please read the [Architecture & Design Philosophy Guide](src/README.md).**
+📚 **Documentation:**
+* **[Supported Hardware (`HARDWARE.md`)](HARDWARE.md)** — Implemented chips, displays, audio codecs, sensors, haptics, and drivers.
+* **[Built-in Board Presets (`src/halpp/boards/`)](src/halpp/boards/README.md)** — Ready-to-use ESP32 devkit pinouts and hardware notes.
+* **[Architecture & Design Philosophy Guide](src/README.md)** — Coding idioms, `EspResult<T>`, RAII, and `DefaultInstance<T>` patterns.
 
 ## Dependencies
 
@@ -172,7 +175,8 @@ struct config : detail::Defaults {
   * `/rfid/` — PN532 NFC/RFID driver.
   * `/rtc/` — PCF85063A real-time clock driver.
   * `/segmented/` — Drivers for segmented displays (e.g., HT16K33 Adafruit Backpacks).
-  * `/system/` — Screen/radio/hibernate power management.
+  * `/sensors/` — Sensirion SHTC3 temperature & humidity sensor driver.
+  * `/system/` — Screen/radio/hibernate power management and soft-power rail latching.
 * `/emulated/` — Desktop host shims (`halpp_emulated`) for SDL/unit-test builds without `#ifdef`s.
 * `/src/README.md` — Detailed styling and architectural guide for the library.
 
