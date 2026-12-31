@@ -162,13 +162,15 @@ struct config : detail::Defaults {
 > idf_component_register(... LDFRAGMENTS "${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/sanotts.lf")
 > ```
 > This moves `sanoTTS`'s ~75 KiB of scalar FFT/OLA/melring/LUT `.bss` buffers into PSRAM while keeping its ~8 KiB PIE SIMD scratchpad (`g_scr`) in internal SRAM, freeing internal RAM for the eSpeak G2P stack and PIE SIMD synthesis arena.
+>
+> Speech is played through a `SpeechSink`: `SpeakerSpeechSink` drives a 16-bit mono `Speaker` at the synthesizer's sample rate directly, while `MixerSpeechSink` mixes into a running `Mixer` (any output format). For example, `MixerSpeechSink sink{mixer}; SpeechHandle tts{sink}; tts.speak_async("Your turn");`. `MixerSpeechSink` lives in `audio/tts_mixer_sink.cpp`, so if you list sources explicitly you only need it (and `mixer.cpp`) when you use the Mixer sink.
 
 ## Directory Structure
 
 * `/src/halpp/` — Core HAL implementation headers and source files:
   * `/boards/` — Reusable header-only devkit presets (see [Board Presets Index](src/halpp/boards/README.md)).
   * `/display/` — `esp_lcd` + LVGL v9 displays (including `Jd79660` 4-color e-Paper with auto-diff partial refresh and `Ssd1306` OLED), backlight, touch, and `/display/vendors/` panel init tables.
-  * `/audio/` — I2S master, ES8311 DAC, ES7210 ADC, software mixer, AEC, and AGC.
+  * `/audio/` — I2S master, ES8311 DAC, ES7210 ADC, software mixer, AEC, AGC, and optional offline TTS (`sanoTTS`) with Speaker/Mixer sinks.
   * `/battery/` — ADC oneshot + calibration LiPo battery monitor.
   * `/buzzer/` — Tickless LEDC passive buzzer & melody player (see [Buzzer Guide](src/halpp/buzzer/README.md)).
   * `/core/` — `DefaultInstance<T>` CRTP singleton helper.

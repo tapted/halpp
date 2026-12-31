@@ -1,300 +1,194 @@
 #pragma once
 
-#include <algorithm>
 #include <atomic>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
-#include <type_traits>
+#include <span>
 
 #include "espbase/esp_result.hpp"
-#include "espbase/pm_lock.hpp"
-#include "halpp/audio/mixer.hpp"
-#include "halpp/audio/speaker.hpp"
 #include "halpp/config.hpp"
+
+// FreeRTOS: `SemaphoreHandle_t` is `struct QueueDefinition*`. Forward-declared so this header
+// does not pull in FreeRTOS.
+struct QueueDefinition;
 
 namespace halpp::audio {
 
-namespace detail {
+class Speaker;
+class Mixer;
 
-using PcmSinkFn = int (*)(const int16_t* samples, size_t count, void* user);
+// Read-only view of a cancellation flag. A default-constructed token is never cancelled and marks
+// the operation as non-interruptible (e.g. SpeechHandle::speak_blocking()).
+class CancelToken {
+ public:
+  constexpr CancelToken() = default;
+  explicit constexpr CancelToken(const std::atomic<bool>& flag) : flag_(&flag) {}
 
-uint32_t tts_sample_rate_hz();
-void tts_delay_ms(uint32_t ms);
-bool tts_start_async_task(void (*entry)(void*), void* arg);
-[[noreturn]] void tts_finish_async_task(SemaphoreHandle_t done_sem);
-EspResult<> tts_synthesize_pcm(const char* text, PcmSinkFn sink, void* user, uint8_t volume_pct,
-                               bool is_async);
-
-template <typename T>
-using NormalizedSpeechOutput = std::conditional_t<std::derived_from<T, Speaker>, Speaker, T>;
-
-}  // namespace detail
-
-// Compile-time output adapter trait for BasicSpeechHandle<Output>.
-// Specializations provide:
-//   - EspResult<> ensure_ready(uint8_t volume_pct, uint32_t sample_rate_hz,
-//                              const std::atomic<bool>* cancel_flag);
-//   - int write_pcm(const int16_t* samples, size_t count, const std::atomic<bool>* cancel_flag);
-//   - void flush_tail(const std::atomic<bool>* cancel_flag);
-//   - void teardown();
-template <typename Output>
-struct SpeechOutput;
-
-// Direct Speaker output: manages optional BoardPower audio rail, Speaker TX lifecycle,
-// hardware volume, and trailing I2S DMA silence flush.
-template <>
-struct SpeechOutput<Speaker> {
-  explicit constexpr SpeechOutput(Speaker& speaker) : speaker_(&speaker) {}
-
-  EspResult<> ensure_ready(uint8_t volume_pct, uint32_t sample_rate_hz,
-                           const std::atomic<bool>* cancel_flag);
-  int write_pcm(const int16_t* samples, size_t count, const std::atomic<bool>* cancel_flag);
-  void flush_tail(const std::atomic<bool>* cancel_flag);
-  void teardown();
+  bool requested() const { return flag_ && flag_->load(std::memory_order_acquire); }
+  constexpr bool interruptible() const { return flag_ != nullptr; }
 
  private:
-  Speaker* speaker_ = nullptr;
-  bool audio_powered_ = false;
-  uint8_t last_volume_pct_ = 0;
+  const std::atomic<bool>* flag_ = nullptr;
 };
 
-// Mixer output: acquires a mono 16-bit stream at the synthesizer's native sample rate from an
-// already-running halpp::audio::Mixer and writes PCM chunks into it without tearing down the
-// shared Mixer or Speaker. Inline so Speaker-only builds never link mixer.cpp.
-template <>
-struct SpeechOutput<Mixer> {
-  explicit constexpr SpeechOutput(Mixer& mixer) : mixer_(&mixer) {}
+// Destination for synthesized speech: mono, 16-bit PCM at the rate passed to begin().
+//
+// SpeechHandle drives a sink as: begin() -> write()* -> drain() (only if not cancelled) and then
+// end() (unless the handle is kept warm). write() is called once per synthesized chunk, so the
+// virtual dispatch cost is negligible next to synthesis and the blocking audio write itself.
+// Cancellation is checked by the caller around every write(); sinks only need `cancel` to bound
+// their own blocking waits.
+class SpeechSink {
+ public:
+  // Prepares the sink to accept PCM. Called before every utterance, so it must be cheap when the
+  // sink is already active (keep-warm). On failure the sink must leave itself idle.
+  virtual EspResult<> begin(uint32_t sample_rate_hz, uint8_t volume_pct, CancelToken cancel) = 0;
 
-  inline EspResult<> ensure_ready(uint8_t /*volume_pct*/, uint32_t sample_rate_hz,
-                                  const std::atomic<bool>* cancel_flag) {
-    if (!mixer_ || !mixer_->is_running()) return ESP_ERR_INVALID_STATE;
-    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) return ESP_ERR_NOT_FINISHED;
-    if (stream_id_ < 0) {
-      stream_id_ = mixer_->acquire_stream(true, sample_rate_hz, 1, 16);
-      if (stream_id_ < 0) return ESP_ERR_NO_MEM;
-    }
-    return ESP_OK;
-  }
+  // Queues `pcm` for playback. Returns false to abort the utterance.
+  virtual bool write(std::span<const int16_t> pcm, CancelToken cancel) = 0;
 
-  inline int write_pcm(const int16_t* samples, size_t count,
-                       const std::atomic<bool>* cancel_flag) {
-    if (!mixer_ || stream_id_ < 0 || !samples || count == 0) return 0;
-    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) return 1;
-    if (mixer_->write_chunk(stream_id_, samples, count) != count) return 1;
-    return (cancel_flag && cancel_flag->load(std::memory_order_acquire)) ? 1 : 0;
-  }
+  // Lets the tail of a completed utterance play out before end() may cut it off.
+  virtual void drain(CancelToken cancel) = 0;
 
-  inline void flush_tail(const std::atomic<bool>* cancel_flag) {
-    if (!mixer_ || stream_id_ < 0) return;
-    // Let buffered audio drain if we are not cancelled (matters when keep_warm is false).
-    const uint32_t latency_ms = std::min<uint32_t>(mixer_->stream_latency_ms(stream_id_), 500);
-    for (uint32_t waited = 0; waited < latency_ms; waited += 20) {
-      if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) break;
-      detail::tts_delay_ms(std::min<uint32_t>(20, latency_ms - waited));
-    }
-  }
+  // Releases any audio session held by the sink. Must be idempotent.
+  virtual void end() = 0;
 
-  inline void teardown() {
-    if (mixer_ && stream_id_ >= 0) {
-      mixer_->release_stream(stream_id_);
-      stream_id_ = -1;
-    }
-  }
+ protected:
+  constexpr SpeechSink() = default;
+  ~SpeechSink() = default;
+  SpeechSink(const SpeechSink&) = delete;
+  SpeechSink& operator=(const SpeechSink&) = delete;
+};
+
+// Plays speech directly on a Speaker. If the Speaker is idle, the sink powers the optional
+// BoardPower audio rail and starts TX itself (and stops both in end()); a Speaker that is already
+// running is left as-is. Also applies hardware volume and flushes trailing I2S DMA silence.
+// The Speaker must be configured for 16-bit mono at the synthesizer's sample rate; use
+// MixerSpeechSink for any other output format.
+class SpeakerSpeechSink final : public SpeechSink {
+ public:
+  explicit constexpr SpeakerSpeechSink(Speaker& speaker) : speaker_(speaker) {}
+  ~SpeakerSpeechSink() { end(); }
+
+  EspResult<> begin(uint32_t sample_rate_hz, uint8_t volume_pct, CancelToken cancel) override;
+  bool write(std::span<const int16_t> pcm, CancelToken cancel) override;
+  void drain(CancelToken cancel) override;
+  void end() override;
 
  private:
-  Mixer* mixer_ = nullptr;
+  Speaker& speaker_;
+  bool started_tx_ = false;
+  bool audio_powered_ = false;
+  uint8_t volume_pct_ = 0;
+};
+
+// Mixes speech into an already-running Mixer through its own mono 16-bit stream (resampled by
+// the Mixer), leaving the shared Mixer and Speaker running. `volume_pct` is applied as the stream
+// gain (on top of the Mixer's master volume). Implemented in tts_mixer_sink.cpp so that builds
+// listing halpp sources explicitly only need mixer.cpp when they use this sink.
+class MixerSpeechSink final : public SpeechSink {
+ public:
+  explicit constexpr MixerSpeechSink(Mixer& mixer) : mixer_(mixer) {}
+  ~MixerSpeechSink() { end(); }
+
+  EspResult<> begin(uint32_t sample_rate_hz, uint8_t volume_pct, CancelToken cancel) override;
+  bool write(std::span<const int16_t> pcm, CancelToken cancel) override;
+  void drain(CancelToken cancel) override;
+  void end() override;
+
+ private:
+  Mixer& mixer_;
   int stream_id_ = -1;
 };
 
-// Interruptible TTS playback handle driving a compile-time selected audio Output (e.g.
-// halpp::audio::Speaker or halpp::audio::Mixer) with PM locking.
+// Interruptible offline (sanoTTS) speech playback into a SpeechSink, holding CPU-frequency and
+// no-light-sleep PM locks while speaking. The sink must outlive the handle.
+//
+//   SpeakerSpeechSink sink{speaker};   // or MixerSpeechSink sink{mixer};
+//   SpeechHandle tts{sink};
+//   tts.speak_async("Your turn");
+//
+// Starting a new utterance cancels and joins any running one. With keep_warm enabled, the sink's
+// audio session (Speaker TX + audio rail, or Mixer stream) stays active between utterances.
+// Destroying the handle cancels any running utterance and ends the sink's session.
 //
 // For ESP32-S3 builds with PSRAM (CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y), pass
 // `LDFRAGMENTS "${HALPP_DIR}/halpp/audio/sanotts.lf"` to `idf_component_register()` so
 // sanoTTS's scalar working buffers (~75 KiB) live in PSRAM while keeping its PIE SIMD
 // scratchpad (`g_scr`, ~8 KiB) in internal SRAM.
-//
-// Passing an already-running handle to speak_async() cancels and joins the previous utterance
-// before starting the new one. When keep_warm is enabled, the output session (Speaker TX + audio
-// rail, or Mixer stream) stays active between utterances. Destroying the handle cancels any
-// running utterance and releases the output session.
-template <typename Output = Speaker>
-class BasicSpeechHandle {
+class SpeechHandle {
  public:
-  explicit constexpr BasicSpeechHandle(Output& output) : output_(output) {}
-  ~BasicSpeechHandle() { release_audio(); }
+  // Longest utterance accepted by speak_async(); longer text is truncated (with a warning).
+  static constexpr size_t kMaxAsyncTextLen = 127;
 
-  BasicSpeechHandle(const BasicSpeechHandle&) = delete;
-  BasicSpeechHandle& operator=(const BasicSpeechHandle&) = delete;
+  explicit constexpr SpeechHandle(SpeechSink& sink) : sink_(sink) {}
+  ~SpeechHandle();
 
-  // Keeps the output session active between utterances on this handle.
-  // Disabling releases any warm audio session once idle.
-  void set_keep_warm(bool enable) {
-    if (keep_warm_ == enable) return;
-    cancel_and_wait();
-    keep_warm_ = enable;
-    if (!keep_warm_) {
-      output_.teardown();
-    }
-  }
+  SpeechHandle(const SpeechHandle&) = delete;
+  SpeechHandle& operator=(const SpeechHandle&) = delete;
 
-  // Non-blocking cancellation request for any utterance running on this handle.
+  // Speaks synchronously on the calling task (not interruptible by cancel()).
+  EspResult<> speak_blocking(const char* text,
+                             uint8_t volume_pct = halpp::config::Audio::DEFAULT_VOLUME);
+
+  // Starts speaking on a background task. The text is copied (see kMaxAsyncTextLen).
+  EspResult<> speak_async(const char* text,
+                          uint8_t volume_pct = halpp::config::Audio::DEFAULT_VOLUME);
+
+  // Non-blocking cancellation request for a running speak_async() utterance.
   void cancel() { cancel_requested_.store(true, std::memory_order_release); }
 
-  // Blocks until any running utterance on this handle completes (or finishes aborting).
-  EspResult<> wait() {
-    if (done_sem_) {
-      xSemaphoreTake(done_sem_, portMAX_DELAY);
-      vSemaphoreDelete(done_sem_);
-      done_sem_ = nullptr;
-    }
-    return result_;
-  }
+  // Blocks until a running speak_async() utterance completes (or finishes aborting) and returns
+  // its result.
+  EspResult<> wait();
 
-  // Cancels any running utterance on this handle and waits for it to stop.
+  // Cancels any running utterance and waits for it to stop.
   void cancel_and_wait() {
     cancel();
     (void)wait();
   }
 
-  // Cancels any running utterance and releases the output session if held warm.
-  void release_audio() {
-    cancel_and_wait();
-    output_.teardown();
-  }
+  // Cancels any running utterance and ends the sink's session, even when kept warm.
+  void release_audio();
 
-  // Speaks synchronously on this handle, reusing the warm output session if enabled (and keeping
-  // it warm afterward when keep_warm is true).
-  EspResult<> speak_blocking(const char* text,
-                             uint8_t volume_pct = halpp::config::Audio::DEFAULT_VOLUME) {
-    cancel_and_wait();
-    return speak_on_handle(text, volume_pct, nullptr);
-  }
+  // Keeps the sink's audio session active between utterances. Disabling ends it once idle.
+  void set_keep_warm(bool enable);
 
-  bool is_running() const {
-    return done_sem_ != nullptr && uxSemaphoreGetCount(done_sem_) == 0;
-  }
+  bool is_running() const;
 
  private:
-  template <typename T>
-  friend EspResult<> speak_async(BasicSpeechHandle<T>& handle, const char* text,
-                                 uint8_t volume_pct);
+  static void worker_entry(void* arg);
+  EspResult<> speak(const char* text, uint8_t volume_pct, CancelToken cancel);
 
-  struct SinkCtx {
-    SpeechOutput<Output>* output = nullptr;
-    const std::atomic<bool>* cancel_flag = nullptr;
-  };
-
-  static int pcm_sink(const int16_t* samples, size_t count, void* user) {
-    auto* ctx = static_cast<SinkCtx*>(user);
-    return ctx->output->write_pcm(samples, count, ctx->cancel_flag);
-  }
-
-  static void worker_entry(void* arg) {
-    auto* self = static_cast<BasicSpeechHandle*>(arg);
-    SemaphoreHandle_t sem = self->done_sem_;
-    self->result_ =
-        self->speak_on_handle(self->text_, self->volume_pct_, &self->cancel_requested_).error();
-    detail::tts_finish_async_task(sem);
-  }
-
-  EspResult<> speak_on_handle(const char* text, uint8_t volume_pct,
-                              const std::atomic<bool>* cancel_flag) {
-    if (!text || !*text) return ESP_ERR_INVALID_ARG;
-    auto cancelled = [&]() {
-      return cancel_flag && cancel_flag->load(std::memory_order_acquire);
-    };
-    if (cancelled()) return ESP_ERR_NOT_FINISHED;
-
-    // Keep CPU at max freq and disable light sleep while synthesizing & streaming audio.
-    ScopedPmLock pm_cpu(PmLock::CpuFreqMax);
-    ScopedPmLock pm_no_ls(PmLock::NoLightSleep);
-
-    struct AudioCleanup {
-      SpeechOutput<Output>* output;
-      bool keep;
-      ~AudioCleanup() {
-        if (!keep) output->teardown();
-      }
-    } cleanup{&output_, keep_warm_};
-
-    if (EspError err =
-            output_.ensure_ready(volume_pct, detail::tts_sample_rate_hz(), cancel_flag)) {
-      return err;
-    }
-
-    SinkCtx ctx{.output = &output_, .cancel_flag = cancel_flag};
-    EspResult<> synth_res = detail::tts_synthesize_pcm(text, &pcm_sink, &ctx, volume_pct,
-                                                       cancel_flag != nullptr);
-
-    if (synth_res && !cancelled()) {
-      output_.flush_tail(cancel_flag);
-    }
-    return synth_res;
-  }
-
-  SpeechOutput<Output> output_;
+  SpeechSink& sink_;
   bool keep_warm_ = false;
 
   std::atomic<bool> cancel_requested_{false};
-  SemaphoreHandle_t done_sem_ = nullptr;
+  QueueDefinition* done_sem_ = nullptr;
   esp_err_t result_ = ESP_OK;
   uint8_t volume_pct_ = halpp::config::Audio::DEFAULT_VOLUME;
-  char text_[128] = {};
+  char text_[kMaxAsyncTextLen + 1] = {};
 };
 
-template <typename Output>
-BasicSpeechHandle(Output&) -> BasicSpeechHandle<detail::NormalizedSpeechOutput<Output>>;
+// One-shot synchronous helpers: speak `text` on `speaker` (powering it up and down around the
+// utterance) or into a running `mixer`.
+EspResult<> speak_blocking(Speaker& speaker, const char* text,
+                           uint8_t volume_pct = halpp::config::Audio::DEFAULT_VOLUME);
+EspResult<> speak_blocking(Mixer& mixer, const char* text,
+                           uint8_t volume_pct = halpp::config::Audio::DEFAULT_VOLUME);
 
-using SpeechHandle = BasicSpeechHandle<Speaker>;
-using MixerSpeechHandle = BasicSpeechHandle<Mixer>;
-
-// Synthesizes and streams the English utterance via sanoTTS to `output` synchronously.
-template <typename Output>
-EspResult<> speak_blocking(Output& output, const char* text,
-                           uint8_t volume_pct = halpp::config::Audio::DEFAULT_VOLUME) {
-  BasicSpeechHandle<detail::NormalizedSpeechOutput<Output>> temp(output);
-  return temp.speak_blocking(text, volume_pct);
-}
-
-// Starts speaking the utterance asynchronously on `handle`. If `handle` already has an utterance
-// running, it is cancelled and joined before starting the new utterance.
-template <typename Output>
-EspResult<> speak_async(BasicSpeechHandle<Output>& handle, const char* text,
-                        uint8_t volume_pct = halpp::config::Audio::DEFAULT_VOLUME) {
-  if (!text || !*text) return ESP_ERR_INVALID_ARG;
-
-  handle.cancel_and_wait();
-
-  handle.done_sem_ = xSemaphoreCreateBinary();
-  if (!handle.done_sem_) return ESP_ERR_NO_MEM;
-
-  const size_t len = std::min(std::strlen(text), sizeof(handle.text_) - 1);
-  std::memcpy(handle.text_, text, len);
-  handle.text_[len] = '\0';
-  handle.volume_pct_ = volume_pct;
-  handle.result_ = ESP_OK;
-  handle.cancel_requested_.store(false, std::memory_order_release);
-
-  if (!detail::tts_start_async_task(&BasicSpeechHandle<Output>::worker_entry, &handle)) {
-    vSemaphoreDelete(handle.done_sem_);
-    handle.done_sem_ = nullptr;
-    return ESP_ERR_NO_MEM;
-  }
-  return ESP_OK;
+inline EspResult<> speak_async(SpeechHandle& handle, const char* text,
+                               uint8_t volume_pct = halpp::config::Audio::DEFAULT_VOLUME) {
+  return handle.speak_async(text, volume_pct);
 }
 
 }  // namespace halpp::audio
 
 namespace halpp {
-using audio::BasicSpeechHandle;
-using audio::MixerSpeechHandle;
+using audio::MixerSpeechSink;
 using audio::speak_async;
 using audio::speak_blocking;
+using audio::SpeakerSpeechSink;
 using audio::SpeechHandle;
-using audio::SpeechOutput;
+using audio::SpeechSink;
 }  // namespace halpp
