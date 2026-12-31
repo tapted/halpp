@@ -1,0 +1,13 @@
+# Optional ESP-IDF linker fragment for halpp::audio TTS (sanoTTS on ESP32-S3 with PSRAM).
+#
+# Keeps only sanoTTS's PIE SIMD activation scratchpad (g_scr, ~8 KiB) in internal SRAM
+# and moves its scalar FFT/OLA/melring/LUT working buffers (~75 KiB) into PSRAM
+# (requires CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y).
+#
+# Usage in main/CMakeLists.txt:
+#   idf_component_register(... LDFRAGMENTS "${HALPP_DIR}/halpp/audio/sanotts.lf")
+[mapping:halpp_sanotts_extram]
+archive: libsanotts.a
+entries:
+    snt_nano (extram_bss)
+    snt_nano:g_scr (default)

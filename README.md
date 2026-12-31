@@ -157,6 +157,12 @@ struct config : detail::Defaults {
 
 > **Note on optional components:** Board presets guard managed-component headers (such as `esp_lcd_st77916`, `esp_lcd_touch_cst816s`, and `esp_io_expander_tca9554`) with `#if __has_include(...)`, so you only need to list the components you actually use in `idf_component.yml` / `REQUIRES`. If your `CMakeLists.txt` lists `halpp` source files explicitly instead of globbing `deps/halpp/src/*.cpp`, remember to include any display vendor `.cpp` file referenced by your board preset (e.g., `display/vendors/st77916.cpp`).
 
+> **Note on offline TTS (`halpp/audio/tts.hpp` + `sanoTTS`):** When enabling `sanotts` on ESP32-S3 with PSRAM (`CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y`), include the optional linker fragment `src/halpp/audio/sanotts.lf` in your component's `LDFRAGMENTS`:
+> ```cmake
+> idf_component_register(... LDFRAGMENTS "${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/sanotts.lf")
+> ```
+> This moves `sanoTTS`'s ~75 KiB of scalar FFT/OLA/melring/LUT `.bss` buffers into PSRAM while keeping its ~8 KiB PIE SIMD scratchpad (`g_scr`) in internal SRAM, freeing internal RAM for the eSpeak G2P stack and PIE SIMD synthesis arena.
+
 ## Directory Structure
 
 * `/src/halpp/` — Core HAL implementation headers and source files:
