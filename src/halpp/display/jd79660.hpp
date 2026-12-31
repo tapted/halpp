@@ -61,6 +61,28 @@ enum class EpdBorder : uint8_t {
   Floating = 0x4,  // CDI = 0x97 (VBD=100, Hi-Z border)
 };
 
+// PLL clock frame-rate setting (R30H): Dynamic (0x08, default) or fixed Hz (Dyna=0).
+enum class EpdPllRate : uint8_t {
+  Dynamic = 0x08,  // Default: Dyna=1 (MTP LUT controls frame rate)
+  Hz12_5 = 0x00,
+  Hz25 = 0x01,
+  Hz50 = 0x02,
+  Hz65 = 0x03,
+  Hz75 = 0x04,
+  Hz85 = 0x05,
+  Hz100 = 0x06,
+  Hz120 = 0x07,  // Experimental max fixed scan clock
+};
+
+// Experimental partial window (R83H PTL). X bounds align to 4-pixel (1-byte) boundaries.
+struct EpdPartialWindow {
+  uint16_t x_start = 0;  // Inclusive, aligned down to multiple of 4
+  uint16_t x_end = 0;    // Inclusive, aligned up to (4k + 3)
+  uint16_t y_start = 0;  // Inclusive
+  uint16_t y_end = 0;    // Inclusive
+  bool enabled = false;
+};
+
 class Jd79660 : public Display {
  public:
   using Display::Display;
@@ -115,6 +137,18 @@ class Jd79660 : public Display {
   void set_border(EpdBorder border);
   EpdBorder border() const;
 
+  // Experimental PLL frame-rate override (R30H). Default is EpdPllRate::Dynamic (0x08).
+  void set_pll_rate(EpdPllRate rate);
+  EpdPllRate pll_rate() const;
+
+  // Experimental partial window (R83H PTL). Clamped to panel bounds & 4-pixel X alignment.
+  void set_partial_window(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
+  void clear_partial_window();
+  EpdPartialWindow partial_window() const;
+
+  // Duration of the most recent physical e-Paper commit in milliseconds (0 if none yet).
+  uint32_t last_commit_duration_ms() const;
+
   static EpdColor quantize_rgb888(uint8_t r, uint8_t g, uint8_t b);
   static EpdColor quantize_rgb565(uint16_t rgb565);
 
@@ -125,6 +159,8 @@ class Jd79660 : public Display {
   struct CommitOptions {
     EpdRefreshMode mode = EpdRefreshMode::Standard;
     EpdBorder border = EpdBorder::White;
+    EpdPllRate pll = EpdPllRate::Dynamic;
+    EpdPartialWindow partial{};
     bool mirror_x = false;
     bool mirror_y = false;
   };
@@ -134,7 +170,7 @@ class Jd79660 : public Display {
   static void worker_entry(void* arg);
   void worker_loop();
 
-  EspResult<> commit_buffer_blocking(std::span<const uint8_t> fb, const CommitOptions& opts);
+  EspResult<> commit_buffer_blocking(std::span<uint8_t> fb, const CommitOptions& opts);
 
   EspResult<> power_on_panel();
   void power_off_panel();
@@ -169,6 +205,8 @@ class Jd79660 : public Display {
 
   mutable std::mutex commit_mtx_;
   EpdBorder border_ = EpdBorder::White;
+  EpdPllRate pll_rate_ = EpdPllRate::Dynamic;
+  EpdPartialWindow partial_window_{};
   bool mirror_x_ = false;
   bool mirror_y_ = false;
   bool has_pending_ = false;
@@ -178,6 +216,7 @@ class Jd79660 : public Display {
   bool committing_ = false;
   bool worker_stop_ = false;
   uint32_t last_committed_hash_ = 0;
+  uint32_t last_commit_ms_ = 0;
   bool has_committed_ = false;
   EspResult<> last_commit_result_ = ESP_OK;
 

@@ -96,10 +96,10 @@ flowchart LR
   - `TSCL` / `TSDA` (pins 6–7, optional external LM75 I²C master port) are left **NC**.
   - `SDI` is write-only in standard 4-wire SPI (no `MISO` line), so SPI readback commands (`R40H TSC`, `R51H LPD`, `R70H REV`, `R81H VV`, `R92H RMTP`) are unused.
 - **Built-In Temperature Sensor:** The `JD79660AA` includes an internal temperature sensor used automatically to select the factory-calibrated MTP waveform LUT (`R00H PSR` param 2 = `0x29` sets `TS_AUTO = 1` on reset; `R41H TSE` defaults to `0x00`, internal sensor enabled with `0 °C` offset). No external sensor wiring is required.
-- **Refresh Modes & Times:**
+- **Refresh Modes & Experimental Speed Controls:**
   - `EpdRefreshMode::Standard`: ~20.6 s at room temperature (best 4-color saturation).
   - `EpdRefreshMode::Fast`: ~12–17.5 s via `0xE0=0x02`, `0xE6=0x5D`, `0xA5=0x00` (overrides the temperature-indexed LUT selector to pick a shorter high-temperature waveform).
-  - **No sub-second partial refresh:** Although `R83H (PTL)` exists in the register map, gates still scan the full panel and 4-color Spectra/G-series ink requires the full multi-pigment sorting waveform to prevent severe ghosting.
+  - **Experimental `R30H (PLL)` & `R83H (PTL)`:** `Jd79660::set_pll_rate(EpdPllRate)` exposes `Dynamic` (`0x08`, default) and fixed frame rates up to `Hz120` (`0x07`), and `set_partial_window(x, y, w, h)` / `clear_partial_window()` exposes `R83H (PTL)` (4-pixel X-aligned RAM window). Note that `JD79660AA` has **no MCU-writable LUT registers** (waveforms live in factory MTP) and gates still scan outside the `PTL` window, so sub-second partial refresh is not supported; these controls are exposed for benchmarking.
 - **Hardware Mirroring & Border Color:**
   - **Mirror (`R00H PSR` `SHL` bit 2 / `UD` bit 3):** Initialized from `config::Display::{MIRROR_X, MIRROR_Y}` and changeable at runtime via `Display::mirror(mirror_x, mirror_y)`.
   - **Border (`R50H CDI` `VBD[2:0]` with `DDX=1`, `CDI=0111`):** Configurable via `Jd79660::set_border(EpdBorder)` (`Black=0x17`, `White=0x37` default, `Yellow=0x57`, `Red=0x77`, `Floating=0x97`). Both mirror and border settings are folded into the commit hash so changes always trigger a physical refresh.

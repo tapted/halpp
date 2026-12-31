@@ -177,7 +177,10 @@ EspResult<> Jd79660::begin() {
     mirror_x_ = config::Display::MIRROR_X;
     mirror_y_ = config::Display::MIRROR_Y;
     border_ = EpdBorder::White;
+    pll_rate_ = EpdPllRate::Dynamic;
+    partial_window_ = {};
     last_committed_hash_ = s_rtc_committed_hash;
+    last_commit_ms_ = 0;
     has_committed_ = s_rtc_has_committed;
     has_pending_ = false;
     committing_ = false;
@@ -477,6 +480,55 @@ EpdBorder Jd79660::border() const {
   return border_;
 }
 
+void Jd79660::set_pll_rate(EpdPllRate rate) {
+  std::lock_guard lock(commit_mtx_);
+  pll_rate_ = rate;
+}
+
+EpdPllRate Jd79660::pll_rate() const {
+  std::lock_guard lock(commit_mtx_);
+  return pll_rate_;
+}
+
+void Jd79660::set_partial_window(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+  if (w == 0 || h == 0 || config_.width == 0 || config_.height == 0) {
+    clear_partial_window();
+    return;
+  }
+  const uint16_t x0 = static_cast<uint16_t>(std::min<uint16_t>(x, config_.width - 1) & ~3U);
+  const uint16_t x1_raw = static_cast<uint16_t>(std::min<uint32_t>(
+      static_cast<uint32_t>(x) + w - 1U, static_cast<uint32_t>(config_.width - 1U)));
+  const uint16_t x1 = static_cast<uint16_t>(
+      std::min<uint32_t>(x1_raw | 3U, static_cast<uint32_t>(config_.width - 1U)));
+  const uint16_t y0 = std::min<uint16_t>(y, config_.height - 1);
+  const uint16_t y1 = static_cast<uint16_t>(std::min<uint32_t>(
+      static_cast<uint32_t>(y) + h - 1U, static_cast<uint32_t>(config_.height - 1U)));
+
+  std::lock_guard lock(commit_mtx_);
+  partial_window_ = {
+      .x_start = x0,
+      .x_end = x1,
+      .y_start = y0,
+      .y_end = y1,
+      .enabled = (x1 > x0 && y1 >= y0),
+  };
+}
+
+void Jd79660::clear_partial_window() {
+  std::lock_guard lock(commit_mtx_);
+  partial_window_ = {};
+}
+
+EpdPartialWindow Jd79660::partial_window() const {
+  std::lock_guard lock(commit_mtx_);
+  return partial_window_;
+}
+
+uint32_t Jd79660::last_commit_duration_ms() const {
+  std::lock_guard lock(commit_mtx_);
+  return last_commit_ms_;
+}
+
 EspResult<> Jd79660::commit_async(bool force) {
   return commit_async(refresh_mode_, force);
 }
@@ -491,6 +543,8 @@ EspResult<> Jd79660::commit_async(EpdRefreshMode mode, bool force) {
     opts = {
         .mode = mode,
         .border = border_,
+        .pll = pll_rate_,
+        .partial = partial_window_,
         .mirror_x = mirror_x_,
         .mirror_y = mirror_y_,
     };
@@ -694,7 +748,7 @@ EspResult<> Jd79660::init_controller(const CommitOptions& opts) {
       static_cast<uint8_t>(config_.height & 0xFF),
   };
   const uint8_t reg_e9[] = {0x01};
-  const uint8_t reg_pll[] = {0x08};
+  const uint8_t reg_pll[] = {static_cast<uint8_t>(opts.pll)};
 
   if (EspError err = send_cmd_data(0x4D, reg_4d, sizeof(reg_4d))) return err;
   if (EspError err = send_cmd_data(0x00, reg_psr, sizeof(reg_psr))) return err;
@@ -703,6 +757,22 @@ EspResult<> Jd79660::init_controller(const CommitOptions& opts) {
   if (EspError err = send_cmd_data(0x61, reg_tres, sizeof(reg_tres))) return err;
   if (EspError err = send_cmd_data(0xE9, reg_e9, sizeof(reg_e9))) return err;
   if (EspError err = send_cmd_data(0x30, reg_pll, sizeof(reg_pll))) return err;
+
+  // Experimental partial window (R83H PTL) if enabled.
+  if (opts.partial.enabled) {
+    const uint8_t reg_ptl[9] = {
+        static_cast<uint8_t>((opts.partial.x_start >> 8) & 0x03U),
+        static_cast<uint8_t>(opts.partial.x_start & 0xFCU),
+        static_cast<uint8_t>((opts.partial.x_end >> 8) & 0x03U),
+        static_cast<uint8_t>((opts.partial.x_end & 0xFCU) | 0x03U),
+        static_cast<uint8_t>((opts.partial.y_start >> 8) & 0x03U),
+        static_cast<uint8_t>(opts.partial.y_start & 0xFFU),
+        static_cast<uint8_t>((opts.partial.y_end >> 8) & 0x03U),
+        static_cast<uint8_t>(opts.partial.y_end & 0xFFU),
+        0x01U,  // PMODE = 1 (enable partial mode)
+    };
+    if (EspError err = send_cmd_data(0x83, reg_ptl, sizeof(reg_ptl))) return err;
+  }
 
   // Power ON (PON) and wait for booster ready.
   if (EspError err = send_cmd(0x04)) return err;
@@ -721,13 +791,14 @@ EspResult<> Jd79660::init_controller(const CommitOptions& opts) {
   return ESP_OK;
 }
 
-EspResult<> Jd79660::commit_buffer_blocking(std::span<const uint8_t> fb, const CommitOptions& opts) {
+EspResult<> Jd79660::commit_buffer_blocking(std::span<uint8_t> fb, const CommitOptions& opts) {
   const int64_t t_start = esp_timer_get_time();
   const uint32_t hash = hash_buffer(fb, pack_panel_cfg_tag(opts));
-  ESP_LOGI(TAG, "Starting e-Paper commit (mode=%s, mirror=%d/%d, border=%u, %u bytes)...",
-           opts.mode == EpdRefreshMode::Fast ? "Fast" : "Standard", opts.mirror_x ? 1 : 0,
-           opts.mirror_y ? 1 : 0, static_cast<unsigned>(opts.border),
-           static_cast<unsigned>(fb.size()));
+  ESP_LOGI(TAG,
+           "Starting e-Paper commit (mode=%s, pll=0x%02x, ptl=%d, mirror=%d/%d, border=%u)...",
+           opts.mode == EpdRefreshMode::Fast ? "Fast" : "Standard",
+           static_cast<unsigned>(opts.pll), opts.partial.enabled ? 1 : 0, opts.mirror_x ? 1 : 0,
+           opts.mirror_y ? 1 : 0, static_cast<unsigned>(opts.border));
 
   struct RailGuard {
     Jd79660* self;
@@ -737,37 +808,56 @@ EspResult<> Jd79660::commit_buffer_blocking(std::span<const uint8_t> fb, const C
   if (EspError err = power_on_panel()) return err;
   if (EspError err = init_controller(opts)) return err;
 
-    // Stream the full 2-bpp framebuffer via SPI DMA (0x10 = Data Start Transmission).
-    if (SemaphoreHandle_t sem = flush_sem()) {
-      xSemaphoreTake(sem, 0);
+  // Stream the 2-bpp framebuffer via SPI DMA (0x10 = Data Start Transmission).
+  // When R83H partial window is active, compact only the window sub-rectangle to the front of
+  // `fb` (which is our private tx_fb_ DMA buffer).
+  size_t tx_bytes = fb.size();
+  if (opts.partial.enabled) {
+    const size_t col_start = opts.partial.x_start / 4U;
+    const size_t col_bytes = (opts.partial.x_end - opts.partial.x_start + 1U) / 4U;
+    size_t dst_off = 0;
+    for (uint16_t y = opts.partial.y_start; y <= opts.partial.y_end; ++y) {
+      const size_t src_off = static_cast<size_t>(y) * stride_bytes_ + col_start;
+      std::memmove(fb.data() + dst_off, fb.data() + src_off, col_bytes);
+      dst_off += col_bytes;
     }
-    if (EspError err = esp_lcd_panel_io_tx_color(config_.io_handle, 0x10, fb.data(), fb.size())) {
-      return err.log(TAG, "SPI framebuffer DMA transfer failed");
-    }
-    if (SemaphoreHandle_t sem = flush_sem()) {
-      if (xSemaphoreTake(sem, pdMS_TO_TICKS(1000)) != pdTRUE) {
-        ESP_LOGE(TAG, "Timed out waiting for SPI DMA completion");
-        return ESP_ERR_TIMEOUT;
-      }
-    }
-
-    // Display Refresh (DRF) — takes ~12-17 s (Fast) or ~20 s (Standard); waits ticklessly on
-    // BUSY_N.
-    const uint8_t zero = 0x00;
-    if (EspError err = send_cmd_data(0x12, &zero, 1)) return err;
-    if (EspError err = wait_busy(35000)) return err;
-
-    // Power OFF (POF) + Deep Sleep (DSLP) before rail_guard isolates pins and cuts EPD3V3_EN.
-    if (EspError err = send_cmd_data(0x02, &zero, 1)) return err;
-    wait_busy(5000).log_error(TAG, "POF busy wait timed out");
-
-    const uint8_t dslp_check = 0xA5;
-    send_cmd_data(0x07, &dslp_check, 1).log_error(TAG, "DSLP command failed");
-
-    const int64_t elapsed_ms = (esp_timer_get_time() - t_start) / 1000LL;
-    ESP_LOGI(TAG, "e-Paper commit complete in %lld ms (hash=0x%08lx)", elapsed_ms,
-             static_cast<unsigned long>(hash));
-    return ESP_OK;
+    tx_bytes = dst_off;
   }
+
+  if (SemaphoreHandle_t sem = flush_sem()) {
+    xSemaphoreTake(sem, 0);
+  }
+  if (EspError err = esp_lcd_panel_io_tx_color(config_.io_handle, 0x10, fb.data(), tx_bytes)) {
+    return err.log(TAG, "SPI framebuffer DMA transfer failed");
+  }
+  if (SemaphoreHandle_t sem = flush_sem()) {
+    if (xSemaphoreTake(sem, pdMS_TO_TICKS(1000)) != pdTRUE) {
+      ESP_LOGE(TAG, "Timed out waiting for SPI DMA completion");
+      return ESP_ERR_TIMEOUT;
+    }
+  }
+
+  // Display Refresh (DRF) — takes ~12-17 s (Fast) or ~20 s (Standard); waits ticklessly on
+  // BUSY_N.
+  const uint8_t zero = 0x00;
+  if (EspError err = send_cmd_data(0x12, &zero, 1)) return err;
+  if (EspError err = wait_busy(35000)) return err;
+
+  // Power OFF (POF) + Deep Sleep (DSLP) before rail_guard isolates pins and cuts EPD3V3_EN.
+  if (EspError err = send_cmd_data(0x02, &zero, 1)) return err;
+  wait_busy(5000).log_error(TAG, "POF busy wait timed out");
+
+  const uint8_t dslp_check = 0xA5;
+  send_cmd_data(0x07, &dslp_check, 1).log_error(TAG, "DSLP command failed");
+
+  const int64_t elapsed_ms = (esp_timer_get_time() - t_start) / 1000LL;
+  {
+    std::lock_guard lock(commit_mtx_);
+    last_commit_ms_ = static_cast<uint32_t>(elapsed_ms);
+  }
+  ESP_LOGI(TAG, "e-Paper commit complete in %lld ms (hash=0x%08lx)", elapsed_ms,
+           static_cast<unsigned long>(hash));
+  return ESP_OK;
+}
 
 }  // namespace halpp
