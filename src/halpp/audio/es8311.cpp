@@ -1,6 +1,8 @@
 #include "halpp/audio/es8311.hpp"
 
+#include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -94,12 +96,13 @@ constexpr uint8_t CLK06_PRESERVE_MASK = 0xE0;
 constexpr uint8_t CLK06_BCLK_DIV_DIRECT_THRESHOLD = 19;
 constexpr uint8_t CLK07_PRESERVE_MASK = 0xC0;
 
-// REG 0x09 / 0x0A: SDP Word Length Bitfields
+// REG 0x09 / 0x0A: SDP Word Length & Mute Bitfields
 constexpr uint8_t SDP_RES_24BIT = 0u << 2;
 constexpr uint8_t SDP_RES_20BIT = 1u << 2;
 constexpr uint8_t SDP_RES_18BIT = 2u << 2;
 constexpr uint8_t SDP_RES_16BIT = 3u << 2;
 constexpr uint8_t SDP_RES_32BIT = 4u << 2;
+constexpr uint8_t SDP_OUT_MUTE = 1u << 6;
 
 // REG 0x0D - 0x14: System Power & Mic Bitfields
 constexpr uint8_t SYS0D_POWER_UP_VMID = 0x01;  // Power up analog + VMID normal charge
@@ -111,10 +114,17 @@ constexpr uint8_t SYS12_PDN_DAC = 0x02;        // PDN_DAC = 1
 constexpr uint8_t SYS13_PDN_OUTPUT = 0x00;     // Disable output driver
 constexpr uint8_t SYS13_ENABLE_OUTPUT = 0x10;  // Enable output driver
 constexpr uint8_t SYS14_PDN_MIC_PGA = 0x00;    // Disable MIC bias & PGA
-constexpr uint8_t SYS14_ANALOG_MIC_MAX_PGA = 0x1A;
+constexpr uint8_t SYS14_LINSEL_MIC1 = 0x10;    // Analog input MIC1P/MIC1N
+constexpr uint8_t SYS14_LINSEL_PGA_MASK = 0x3F;
+constexpr uint8_t SYS14_PGA_MAX_STEPS = 10;    // 10 * 3 dB = 30 dB analog PGA max
+constexpr uint8_t SYS14_ANALOG_MIC_MAX_PGA = SYS14_LINSEL_MIC1 | SYS14_PGA_MAX_STEPS;
 constexpr uint8_t SYS14_DMIC_ENABLE = 1u << 6;
 
-// REG 0x17 - 0x1C: ADC & ALC Bitfields
+// REG 0x15 - 0x1C: ADC & ALC Bitfields
+constexpr uint8_t ADC15_RAMPRATE_MASK = 0x0F;
+constexpr uint8_t ADC16_SCALE_MASK = 0x07;
+constexpr uint8_t ADC16_SCALE_MAX_STEPS = 7;  // 7 * 6 dB = 42 dB digital/ADC scale max
+constexpr uint8_t ADC17_VOL_0DB = 0xBF;       // 0 dB (0x00 = -95.5 dB, 0xFF = +32 dB, 0.5 dB/step)
 constexpr uint8_t ADC17_GAIN_DEFAULT = 0xC8;
 constexpr uint8_t ADC18_ALC_ENABLE = 1u << 7;
 constexpr uint8_t ADC18_ALC_VOICE_PROFILE = 0xDA;  // ALC enabled, -7.5 dBFS target
@@ -260,19 +270,13 @@ const CoeffDiv* get_coeff(uint32_t mclk, uint32_t rate) {
 
 }  // namespace
 
-EspResult<> Es8311::reset() {
-  if (i2c_dev_) {
-    set_voice_mute(true);  // Mute before shutdown to prevent pops
-  }
-  return i2c_dev_.reset();  // Automatically calls i2c_master_bus_rm_device
-}
-
-EspResult<> Es8311::powerdown() {
+EspResult<> Es8311::powerdown_hardware() {
   // Treat uninitialized in powerdown as OK.
   if (!i2c_dev_) return ESP_OK;
 
-  // 1. Mute DAC and drop digital volume to minimum (-95.5 dB)
+  // 1. Mute DAC/ADC and drop digital DAC volume to minimum (-95.5 dB)
   if (EspError err = set_voice_mute(true)) return err;
+  if (EspError err = set_mic_mute(true)) return err;
   if (EspError err = write_reg(ES8311_DAC_REG32, DAC32_VOL_MIN)) return err;
 
   // 2. Power down DAC, output driver, and analog MIC/PGA
@@ -289,6 +293,80 @@ EspResult<> Es8311::powerdown() {
   if (EspError err = write_reg(ES8311_RESET_REG00, RESET00_STANDBY)) return err;
 
   return i2c_dev_.reset();
+}
+
+EspResult<> Es8311::retain_codec(uint8_t i2c_address, uint32_t sample_rate,
+                                 i2s_data_bit_width_t bits_per_sample) {
+  if (codec_users_ > 0) {
+    ++codec_users_;
+    return ESP_OK;
+  }
+
+  // 1. Provision the device on the I2C bus via the singleton
+  EspResult<I2CDevice> dev_res = I2CMaster::instance().add_device(i2c_address, ES8311_I2C_FREQ_HZ);
+  if (!dev_res) return dev_res.strip().log_error(TAG, "Failed to attach ES8311 to I2C bus");
+
+  // 2. Configure the Audio parameters
+  halpp::Es8311Config es_cfg = {};
+  es_cfg.mclk_from_mclk_pin = true;
+  es_cfg.mclk_frequency = sample_rate * ES8311_MCLK_RATIO;
+  es_cfg.sample_frequency = sample_rate;
+  switch (bits_per_sample) {
+    case I2S_DATA_BIT_WIDTH_16BIT:
+      es_cfg.resolution = halpp::Es8311Resolution::Res16;
+      break;
+    case I2S_DATA_BIT_WIDTH_24BIT:
+      es_cfg.resolution = halpp::Es8311Resolution::Res24;
+      break;
+    case I2S_DATA_BIT_WIDTH_32BIT:
+      es_cfg.resolution = halpp::Es8311Resolution::Res32;
+      break;
+    default:
+      ESP_LOGW(TAG, "Unsupported BITS_PER_SAMPLE %d", bits_per_sample);
+      return ESP_ERR_INVALID_ARG;
+  }
+
+  // 3. Inject the I2CDevice into the ES8311 module
+  if (EspError err = start(std::move(*dev_res), es_cfg)) {
+    (void)i2c_dev_.reset();
+    return err.log(TAG, "Failed to initialize ES8311 configuration");
+  }
+
+  codec_users_ = 1;
+  // Short safety delay to let the analog blocks / VMID stabilize
+  vTaskDelay(pdMS_TO_TICKS(ES8311_STABILIZE_DELAY_MS));
+  return ESP_OK;
+}
+
+EspResult<> Es8311::release_codec(bool for_powerdown) {
+  if (codec_users_ == 0) return ESP_OK;
+  --codec_users_;
+  if (codec_users_ > 0) return ESP_OK;
+
+  if (for_powerdown) {
+    return powerdown_hardware();
+  }
+  return i2c_dev_.reset();  // Automatically calls i2c_master_bus_rm_device
+}
+
+EspResult<> Es8311::reset() {
+  if (!tx_active_) return ESP_OK;
+  tx_active_ = false;
+  if (i2c_dev_) {
+    (void)set_voice_mute(true);  // Mute before shutdown to prevent pops
+  }
+  return release_codec(false /* for_powerdown */);
+}
+
+EspResult<> Es8311::powerdown() {
+  if (!tx_active_) return ESP_OK;
+  tx_active_ = false;
+  // If another user (Es8311Mic) is still active, only mute the DAC; otherwise powerdown_hardware()
+  // mutes both DAC and ADC before shutting down the codec.
+  if (codec_users_ > 1 && i2c_dev_) {
+    (void)set_voice_mute(true);
+  }
+  return release_codec(true /* for_powerdown */);
 }
 
 EspResult<void> Es8311::write_reg(uint8_t reg_addr, uint8_t data) {
@@ -462,6 +540,57 @@ EspResult<void> Es8311::set_voice_fade(Es8311Fade fade) {
   return write_reg(ES8311_DAC_REG37, reg37);
 }
 
+EspResult<void> Es8311::set_microphone_fade(Es8311Fade fade) {
+  uint8_t reg15;
+  if (EspError err = read_reg(ES8311_ADC_REG15, reg15)) return err;
+  reg15 = (reg15 & ADC15_RAMPRATE_MASK) | (static_cast<uint8_t>(fade) << 4);
+  return write_reg(ES8311_ADC_REG15, reg15);
+}
+
+EspResult<void> Es8311::set_mic_gain(float gain_db) {
+  gain_db = std::clamp(gain_db, 0.0f, 72.0f);
+
+  // Apply analog PGA gain first (0..30 dB in 3 dB steps) for lowest noise floor, then spill any
+  // remaining gain into ADC_SCALE (0..42 dB in 6 dB steps).
+  const float pga_target_db = std::min(gain_db, 30.0f);
+  const uint8_t pga_steps =
+      static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(pga_target_db / 3.0f)), 0,
+                                      static_cast<int>(SYS14_PGA_MAX_STEPS)));
+  const float pga_actual_db = static_cast<float>(pga_steps) * 3.0f;
+
+  const float scale_target_db = std::max(0.0f, gain_db - pga_actual_db);
+  const uint8_t scale_steps =
+      static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(scale_target_db / 6.0f)), 0,
+                                      static_cast<int>(ADC16_SCALE_MAX_STEPS)));
+
+  uint8_t reg14 = 0;
+  if (EspError err = read_reg(ES8311_SYSTEM_REG14, reg14)) return err;
+  reg14 = static_cast<uint8_t>((reg14 & ~SYS14_LINSEL_PGA_MASK) | SYS14_LINSEL_MIC1 | pga_steps);
+  if (EspError err = write_reg(ES8311_SYSTEM_REG14, reg14)) return err;
+
+  uint8_t reg16 = 0;
+  if (EspError err = read_reg(ES8311_ADC_REG16, reg16)) return err;
+  reg16 = static_cast<uint8_t>((reg16 & ~ADC16_SCALE_MASK) | scale_steps);
+  return write_reg(ES8311_ADC_REG16, reg16);
+}
+
+EspResult<void> Es8311::set_mic_volume(int8_t volume_db) {
+  const int clamped = std::clamp(static_cast<int>(volume_db), -95, 32);
+  const uint8_t reg17 = static_cast<uint8_t>(static_cast<int>(ADC17_VOL_0DB) + clamped * 2);
+  return write_reg(ES8311_ADC_REG17, reg17);
+}
+
+EspResult<void> Es8311::set_mic_mute(bool mute) {
+  uint8_t reg0a = 0;
+  if (EspError err = read_reg(ES8311_SDPOUT_REG0A, reg0a)) return err;
+  if (mute) {
+    reg0a |= SDP_OUT_MUTE;
+  } else {
+    reg0a &= ~SDP_OUT_MUTE;
+  }
+  return write_reg(ES8311_SDPOUT_REG0A, reg0a);
+}
+
 EspResult<void> Es8311::configure_microphone(bool digital_mic) {
   uint8_t reg14 = SYS14_ANALOG_MIC_MAX_PGA;
   if (digital_mic) reg14 |= SYS14_DMIC_ENABLE;
@@ -498,43 +627,16 @@ EspResult<> Es8311::on_set_hardware_volume(uint8_t percent) {
 }
 
 EspResult<> Es8311::init_default(uint8_t i2c_address) {
-  // 1. Provision the device on the I2C bus via the singleton
-  EspResult<I2CDevice> dev_res = I2CMaster::instance().add_device(i2c_address, ES8311_I2C_FREQ_HZ);
-  if (!dev_res) return dev_res.strip().log_error(TAG, "Failed to attach ES8311 to I2C bus");
-
-  // 2. Configure the Audio parameters
-  halpp::Es8311Config es_cfg = {};
-  es_cfg.mclk_from_mclk_pin = true;
-  es_cfg.mclk_frequency = config_.sample_rate * ES8311_MCLK_RATIO;
-  es_cfg.sample_frequency = config_.sample_rate;
-  switch (config_.bits_per_sample) {
-    case I2S_DATA_BIT_WIDTH_16BIT:
-      es_cfg.resolution = halpp::Es8311Resolution::Res16;
-      break;
-    case I2S_DATA_BIT_WIDTH_24BIT:
-      es_cfg.resolution = halpp::Es8311Resolution::Res24;
-      break;
-    case I2S_DATA_BIT_WIDTH_32BIT:
-      es_cfg.resolution = halpp::Es8311Resolution::Res32;
-      break;
-    default:
-      ESP_LOGW(TAG, "Unsupported BITS_PER_SAMPLE %d", config_.bits_per_sample);
-      return ESP_ERR_INVALID_ARG;
+  if (!tx_active_) {
+    if (EspError err = retain_codec(i2c_address, config_.sample_rate, config_.bits_per_sample)) {
+      return err;
+    }
+    tx_active_ = true;
   }
 
-  // 3. Inject the I2CDevice into the ES8311 module
-  if (EspError err = start(std::move(*dev_res), es_cfg)) {
-    return err.log(TAG, "Failed to initialize ES8311 configuration");
-  }
-
-  set_voice_fade(halpp::Es8311Fade::Fade64LRCK);
-  configure_microphone(false);
-  set_voice_mute(false);
-  set_voice_volume(config_.default_volume);
-
-  // Short safety delay to let the DAC stabilize
-  vTaskDelay(pdMS_TO_TICKS(ES8311_STABILIZE_DELAY_MS));
-  return ESP_OK;
+  if (EspError err = set_voice_fade(halpp::Es8311Fade::Fade64LRCK)) return err;
+  if (EspError err = set_voice_mute(false)) return err;
+  return set_voice_volume(config_.default_volume);
 }
 
 }  // namespace halpp

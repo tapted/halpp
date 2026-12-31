@@ -179,6 +179,10 @@ struct WaveshareEpaper154gV2 : detail::Defaults {
     static constexpr uint8_t MIC_I2C_ADDRESS = I2CConfig::ADDR_AUDIO;      // 0x18 (ES8311 ADC)
     static constexpr bool SPEAKER_IS_STEREO = false;
     static constexpr bool MIC_IS_STEREO = false;
+    // Analog MEMS mic (MIC2 -> MIC1P/MIC1N): 30 dB analog PGA + 18 dB ADC_SCALE (matches
+    // Waveshare 07_Audio_Test tested range).
+    static constexpr float MIC_DEFAULT_GAIN_DB = 48.0f;
+    static constexpr int8_t MIC_DEFAULT_VOLUME_DB = 0;
   };
 
   // ==========================================================================
