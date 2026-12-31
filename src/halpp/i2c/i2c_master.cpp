@@ -1,5 +1,6 @@
 #include "halpp/i2c/i2c_master.hpp"
 
+#include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #include <esp_log.h>
 
@@ -35,6 +36,7 @@ I2CMaster::I2CMaster() {
     return;
   }
   _initialized = true;
+  recover_if_stuck();
 }
 
 I2CMaster::~I2CMaster() {
@@ -96,6 +98,26 @@ esp_err_t I2CMaster::reset() {
     return ESP_ERR_INVALID_STATE;
   }
   return i2c_master_bus_reset(_bus_handle);
+}
+
+bool I2CMaster::recover_if_stuck() {
+  if (!_bus_handle) return false;
+  if constexpr (I2CConfig::PIN_SDA == GPIO_NUM_NC || I2CConfig::PIN_SCL == GPIO_NUM_NC) {
+    return false;
+  } else {
+    const int sda = gpio_get_level(I2CConfig::PIN_SDA);
+    const int scl = gpio_get_level(I2CConfig::PIN_SCL);
+    if (sda != 0 && scl != 0) return false;
+
+    ESP_LOGW(TAG, "I2C bus stuck (sda=%d, scl=%d); clocking bus recovery...", sda, scl);
+    if (EspError err = i2c_master_bus_reset(_bus_handle)) {
+      err.log(TAG, "I2C bus recovery failed");
+    } else {
+      ESP_LOGI(TAG, "I2C bus recovery complete (sda=%d, scl=%d)",
+               gpio_get_level(I2CConfig::PIN_SDA), gpio_get_level(I2CConfig::PIN_SCL));
+    }
+    return true;
+  }
 }
 
 esp_err_t I2CMaster::probe(uint8_t device_addr) {
