@@ -8,13 +8,16 @@ For complete off-the-shelf devkit pinouts combining these peripherals, see **[Bu
 
 ## Displays & Touch
 
+> **Baseline ESP-IDF & Espressif Component Support:** Beyond the tested chips listed below, `halpp::GenericDisplay`, `halpp::display::Touch`, and `halpp::Exio` bind to factory function pointers (`NEW_PANEL_FUNC`, `NEW_TOUCH_FUNC`, `NEW_EXIO_FUNC`) in your board config—giving baseline support for other controllers bundled with ESP-IDF [`esp_lcd`](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-reference/peripherals/lcd/index.html) or standard Espressif Registry components ([`esp_lcd_touch`](https://components.espressif.com/components/espressif/esp_lcd_touch), [`esp_io_expander`](https://components.espressif.com/components/espressif/esp_io_expander)).
+
 | Chip / Module | Interface | Driver & Header | Highlights |
 | :--- | :--- | :--- | :--- |
 | [**Sitronix ST77916**](https://components.espressif.com/components/espressif/esp_lcd_st77916) | QSPI | `halpp::GenericDisplay`<br/>[`st77916.hpp`](src/halpp/display/vendors/st77916.hpp) | 360×360 round TFT init table, MIPI DCS Idle Mode (8-color low-power), sleep/wake settle sequencing, LVGL v9 |
 | [**Sitronix ST7789**](https://www.buydisplay.com/download/ic/ST7789.pdf) | SPI | `halpp::GenericDisplay`<br/>[`generic_display.hpp`](src/halpp/display/generic_display.hpp) | `esp_lcd_panel_st7789` wrapper supporting custom geometry, `X_GAP` offsets (e.g. 172×320), color inversion, LEDC backlight fade |
+| **Other `esp_lcd_*` Panels** | SPI / QSPI / I²C | `halpp::GenericDisplay`<br/>[`generic_display.hpp`](src/halpp/display/generic_display.hpp) | Baseline support for any ESP-IDF / Espressif Registry [`esp_lcd`](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-reference/peripherals/lcd/index.html) panel driver configured via `Display::NEW_PANEL_FUNC` |
 | [**Jadard JD79660 / JD79660AA**](https://www.good-display.com/product/465.html) | 4-wire SPI | `halpp::Jd79660`<br/>[`jd79660.hpp`](src/halpp/display/jd79660.hpp) | 4-color BWRY 2-bpp e-Paper driver with async FreeRTOS commit worker, Nearest & Floyd-Steinberg dithering, RTC hash dedup, PSR mirror, CDI border, and power-gated refresh |
 | [**Solomon Systech SSD1306**](https://cdn-shop.adafruit.com/datasheets/SSD1306.pdf) | I²C | `halpp::Ssd1306`<br/>[`ssd1306.hpp`](src/halpp/display/ssd1306.hpp) | Monochrome OLED with vertical-page transpose, page-aligned LVGL rounding, contrast fading, and hardware horizontal scroll |
-| [**Hynitron CST816S**](https://files.waveshare.com/wiki/common/CST816S_Datasheet_EN.pdf) *(+ `esp_lcd_touch`)* | I²C (`0x15`) + IRQ | `halpp::display::Touch`<br/>[`touch.hpp`](src/halpp/display/touch.hpp) | Generic `esp_lcd_touch_new_i2c_*` wrapper with ISR-driven wake, phantom-click suppression on wake, and LVGL input device integration |
+| [**Hynitron CST816S**](https://files.waveshare.com/wiki/common/CST816S_Datasheet_EN.pdf) *(+ other [`esp_lcd_touch`](https://components.espressif.com/components/espressif/esp_lcd_touch))* | I²C (`0x15`) + IRQ | `halpp::display::Touch`<br/>[`touch.hpp`](src/halpp/display/touch.hpp) | Generic `esp_lcd_touch_new_i2c_*` wrapper (baseline support for standard Espressif touch components) with ISR-driven wake, phantom-click suppression, and LVGL indev |
 | [**Holtek HT16K33**](https://cdn-shop.adafruit.com/datasheets/ht16K33v110.pdf) | I²C (`0x70`) | `halpp::I2C7Seg`<br/>[`i2c_7seg.hpp`](src/halpp/segmented/i2c_7seg.hpp) | 4-digit 7-segment LED backpack driver (ASCII/int/float/clock formatting, brightness, blink rate) plus `ClockTask` ([`clock_task.hpp`](src/halpp/segmented/clock_task.hpp)) |
 
 ---
@@ -35,9 +38,10 @@ For complete off-the-shelf devkit pinouts combining these peripherals, see **[Bu
 | Chip / Module | Interface | Driver & Header | Highlights |
 | :--- | :--- | :--- | :--- |
 | [**Sensirion SHTC3**](https://sensirion.com/products/catalog/SHTC3) | I²C (`0x70`) | `halpp::sensors::Shtc3`<br/>[`shtc3.hpp`](src/halpp/sensors/shtc3.hpp) | Ultra-low-power temperature & humidity sensor: auto wake/sleep (`0.3 µA` sleep), Normal & Low-Power modes, dual CRC-8 validation |
+| [**DHT11 / DHT22 (AM2302)**](https://cdn-shop.adafruit.com/datasheets/Digital+humidity+and+temperature+sensor+AM2302.pdf) *(via [`happy`](https://github.com/tapted/happy))* | 1-wire GPIO | `HAPPY::Sensors::DhtSensorReader`<br/>[`dht_sensor.hpp`](https://github.com/tapted/happy/blob/main/src/happy/sensors/dht_sensor.hpp) | Lives in `happy` (wrapping `esp-idf-lib/dht`) rather than `halpp`; adds `DHT11` / `DHT22` / `AM2301` / `SI7021` support with minimum read intervals and exponential failure backoff for robustness |
 | [**NXP PCF85063A / ATL**](https://www.nxp.com/docs/en/data-sheet/PCF85063A.pdf) | I²C (`0x51`) + INT | `halpp::Pcf85063A`<br/>[`pcf85063.hpp`](src/halpp/rtc/pcf85063.hpp) | Real-time clock/calendar with Unix time helpers and absolute or relative (`set_alarm_in_seconds`) deep-sleep wake alarms |
 | [**NXP PN532**](https://www.nxp.com/docs/en/nxp/data-sheets/PN532_C1.pdf) ([User Manual](https://www.nxp.com/docs/en/user-guide/141520.pdf)) | I²C (`0x24`) + IRQ / RST | `halpp::Pn532`<br/>[`pn532.hpp`](src/halpp/rfid/pn532.hpp) | 13.56 MHz NFC/RFID transceiver with IRQ-driven and polled passive target scanning, frame validation, and power-down/wake |
-| [**TI TCA9554**](https://www.ti.com/product/TCA9554) *(+ `esp_io_expander`)* | I²C (`0x20`) | `halpp::Exio`<br/>[`exio.hpp`](src/halpp/exio/exio.hpp) | 8-bit I²C GPIO expander wrapper for panel/touch resets, SD card CS/D3, and breakout pins |
+| [**TI TCA9554**](https://www.ti.com/product/TCA9554) *(+ other [`esp_io_expander`](https://components.espressif.com/components/espressif/esp_io_expander))* | I²C (`0x20`) | `halpp::Exio`<br/>[`exio.hpp`](src/halpp/exio/exio.hpp) | 8-bit I²C GPIO expander wrapper (baseline support for standard Espressif expander components) for panel/touch resets, SD CS/D3, and breakout pins |
 
 ---
 
