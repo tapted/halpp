@@ -149,6 +149,12 @@ static i2s_std_config_t get_std_rx_cfg() {
           },
   };
   cfg.clk_cfg.mclk_multiple = AudioCfg::MCLK_MULTIPLE;
+  if constexpr (!AudioCfg::MIC_IS_STEREO) {
+    // On ESP32-S3 (SOC_I2S_HW_VERSION_2), I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG defaults
+    // slot_mask to I2S_STD_SLOT_BOTH even for I2S_SLOT_MODE_MONO, causing RX DMA to capture
+    // both Left and Right slots (2x data rate / half-speed playback). Select LEFT slot only.
+    cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+  }
   if constexpr (AudioCfg::RX_SLOT_BIT_WIDTH != I2S_SLOT_BIT_WIDTH_AUTO) {
     cfg.slot_cfg.slot_bit_width = AudioCfg::RX_SLOT_BIT_WIDTH;
     cfg.slot_cfg.ws_width = static_cast<uint32_t>(AudioCfg::RX_SLOT_BIT_WIDTH);
