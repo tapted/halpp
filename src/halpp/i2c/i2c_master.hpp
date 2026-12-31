@@ -33,7 +33,8 @@ class I2CMaster {
   // Utility functions
   esp_err_t reset();
   // Checks SDA/SCL GPIO levels (<1 us); if either line is stuck LOW (e.g. a VBAT-backed
-  // slave interrupted mid-read by a reset), resets the bus (9 SCL pulses) and returns true.
+  // slave interrupted mid-read by a reset), runs open-drain GPIO bus recovery (up to 9 SCL
+  // pulses + STOP), resets the I2C master FSM, and returns true.
   bool recover_if_stuck();
   esp_err_t probe(uint8_t device_addr);
   esp_err_t scan(uint8_t* found_devices, size_t* count, size_t max_count) const;

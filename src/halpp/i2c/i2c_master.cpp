@@ -1,8 +1,16 @@
 #include "halpp/i2c/i2c_master.hpp"
 
+#include <algorithm>
 #include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #include <esp_log.h>
+#include <esp_rom_gpio.h>
+#include <esp_rom_sys.h>
+#if __has_include(<hal/i2c_periph.h>)
+#include <hal/i2c_periph.h>
+#elif __has_include(<soc/i2c_periph.h>)
+#include <soc/i2c_periph.h>
+#endif
 
 #include "halpp/config.hpp"
 
@@ -10,12 +18,97 @@ using I2CConfig = halpp::config::I2CConfig;
 
 namespace {
 static constexpr char TAG[] = "I2C_Master";
+
+constexpr uint32_t kHwClearWaitUs =
+    std::max<uint32_t>(150u, I2CConfig::CLK_SPEED > 0 ? (12u * 1'000'000u) / I2CConfig::CLK_SPEED
+                                                      : 150u);
+
+// Clock up to 9 SCL pulses at 100 kHz in open-drain GPIO mode until SDA is released,
+// then emit a clean STOP condition (SDA 0->1 while SCL=1).
+// Works reliably on ESP32-S3 where i2c_master_bus_reset() relies on the hardware
+// scl_rst_slv_en FSM, whose completion check (i2c_ll_master_is_bus_clear_done) is a
+// stub in ESP-IDF, never emits STOP, and fails before device clock timing is programmed.
+void bitbang_recover_bus(gpio_num_t sda, gpio_num_t scl, bool enable_pullup) {
+  constexpr uint32_t kHalfPeriodUs = 5;  // 100 kHz standard mode
+
+  // Release both lines before switching to GPIO open-drain so neither glitches LOW.
+  gpio_set_level(sda, 1);
+  gpio_set_level(scl, 1);
+  gpio_set_direction(sda, GPIO_MODE_INPUT_OUTPUT_OD);
+  gpio_set_direction(scl, GPIO_MODE_INPUT_OUTPUT_OD);
+  gpio_pulldown_dis(sda);
+  gpio_pulldown_dis(scl);
+  if (enable_pullup) {
+    gpio_pullup_en(sda);
+    gpio_pullup_en(scl);
+  } else {
+    gpio_pullup_dis(sda);
+    gpio_pullup_dis(scl);
+  }
+  esp_rom_delay_us(kHalfPeriodUs);
+
+  // Clock up to 9 SCL pulses while a slave holds SDA LOW.
+  for (int i = 0; i < 9 && gpio_get_level(sda) == 0; ++i) {
+    gpio_set_level(scl, 0);
+    esp_rom_delay_us(kHalfPeriodUs);
+    gpio_set_level(scl, 1);
+    esp_rom_delay_us(kHalfPeriodUs);
+  }
+
+  // Emit a clean STOP condition: pull SDA LOW while SCL is LOW, then release SCL then SDA.
+  gpio_set_level(scl, 0);
+  esp_rom_delay_us(kHalfPeriodUs);
+  gpio_set_level(sda, 0);
+  esp_rom_delay_us(kHalfPeriodUs);
+  gpio_set_level(scl, 1);
+  esp_rom_delay_us(kHalfPeriodUs);
+  gpio_set_level(sda, 1);
+  esp_rom_delay_us(kHalfPeriodUs);
 }
+
+void reconnect_i2c_pins(gpio_num_t sda, gpio_num_t scl, int port_id) {
+  gpio_set_level(sda, 1);
+  gpio_set_level(scl, 1);
+  esp_rom_gpio_connect_out_signal(sda, i2c_periph_signal[port_id].sda_out_sig, false, false);
+  esp_rom_gpio_connect_in_signal(sda, i2c_periph_signal[port_id].sda_in_sig, false);
+  esp_rom_gpio_connect_out_signal(scl, i2c_periph_signal[port_id].scl_out_sig, false, false);
+  esp_rom_gpio_connect_in_signal(scl, i2c_periph_signal[port_id].scl_in_sig, false);
+}
+}  // namespace
 
 bool I2CMaster::_initialized = false;
 
 I2CMaster::I2CMaster() {
   ESP_LOGI(TAG, "Initializing I2C master bus...");
+
+  // Check for a stuck bus BEFORE attaching the I2C peripheral (e.g. a VBAT/3V3-backed
+  // slave interrupted mid-read by a reset or flash). Using gpio_set_direction() rather
+  // than gpio_config() avoids ESP-IDF v6 esp_gpio_reserve() conflict warnings.
+  if constexpr (I2CConfig::PIN_SDA != GPIO_NUM_NC && I2CConfig::PIN_SCL != GPIO_NUM_NC) {
+    gpio_set_direction(I2CConfig::PIN_SDA, GPIO_MODE_INPUT);
+    gpio_set_direction(I2CConfig::PIN_SCL, GPIO_MODE_INPUT);
+    gpio_pulldown_dis(I2CConfig::PIN_SDA);
+    gpio_pulldown_dis(I2CConfig::PIN_SCL);
+    if constexpr (I2CConfig::ENABLE_PULLUP) {
+      gpio_pullup_en(I2CConfig::PIN_SDA);
+      gpio_pullup_en(I2CConfig::PIN_SCL);
+    } else {
+      gpio_pullup_dis(I2CConfig::PIN_SDA);
+      gpio_pullup_dis(I2CConfig::PIN_SCL);
+    }
+    esp_rom_delay_us(5);
+
+    const int sda = gpio_get_level(I2CConfig::PIN_SDA);
+    const int scl = gpio_get_level(I2CConfig::PIN_SCL);
+    if (sda == 0 || scl == 0) {
+      ESP_LOGW(TAG, "I2C bus stuck at init (sda=%d, scl=%d); running GPIO bus recovery...", sda,
+               scl);
+      bitbang_recover_bus(I2CConfig::PIN_SDA, I2CConfig::PIN_SCL, I2CConfig::ENABLE_PULLUP);
+      ESP_LOGI(TAG, "I2C bus recovery complete (sda=%d, scl=%d)",
+               gpio_get_level(I2CConfig::PIN_SDA), gpio_get_level(I2CConfig::PIN_SCL));
+    }
+  }
+
   i2c_master_bus_config_t bus_config = {
       .i2c_port = I2CConfig::BUS_NUM,
       .sda_io_num = I2CConfig::PIN_SDA,
@@ -36,7 +129,6 @@ I2CMaster::I2CMaster() {
     return;
   }
   _initialized = true;
-  recover_if_stuck();
 }
 
 I2CMaster::~I2CMaster() {
@@ -97,7 +189,13 @@ esp_err_t I2CMaster::reset() {
     ESP_LOGE(TAG, "I2C not initialized");
     return ESP_ERR_INVALID_STATE;
   }
-  return i2c_master_bus_reset(_bus_handle);
+  esp_err_t err = i2c_master_bus_reset(_bus_handle);
+  if (err == ESP_OK) {
+    // On ESP32-S3, i2c_ll_master_is_bus_clear_done() is a stub returning false, so
+    // i2c_master_bus_reset() returns while HW clear-bus SCL pulses are still in flight.
+    esp_rom_delay_us(kHwClearWaitUs);
+  }
+  return err;
 }
 
 bool I2CMaster::recover_if_stuck() {
@@ -109,9 +207,14 @@ bool I2CMaster::recover_if_stuck() {
     const int scl = gpio_get_level(I2CConfig::PIN_SCL);
     if (sda != 0 && scl != 0) return false;
 
-    ESP_LOGW(TAG, "I2C bus stuck (sda=%d, scl=%d); clocking bus recovery...", sda, scl);
-    if (EspError err = i2c_master_bus_reset(_bus_handle)) {
-      err.log(TAG, "I2C bus recovery failed");
+    ESP_LOGW(TAG, "I2C bus stuck (sda=%d, scl=%d); running GPIO bus recovery...", sda, scl);
+    if constexpr (I2CConfig::BUS_NUM < SOC_I2C_NUM) {
+      bitbang_recover_bus(I2CConfig::PIN_SDA, I2CConfig::PIN_SCL, I2CConfig::ENABLE_PULLUP);
+      reconnect_i2c_pins(I2CConfig::PIN_SDA, I2CConfig::PIN_SCL, I2CConfig::BUS_NUM);
+    }
+
+    if (EspError err = reset()) {
+      err.log(TAG, "I2C bus reset failed");
     } else {
       ESP_LOGI(TAG, "I2C bus recovery complete (sda=%d, scl=%d)",
                gpio_get_level(I2CConfig::PIN_SDA), gpio_get_level(I2CConfig::PIN_SCL));
