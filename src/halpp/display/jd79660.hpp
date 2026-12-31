@@ -74,7 +74,20 @@ enum class EpdPllRate : uint8_t {
   Hz120 = 0x07,  // Experimental max fixed scan clock
 };
 
-// Experimental partial window (R83H PTL). X bounds align to 4-pixel (1-byte) boundaries.
+// Partial refresh policy for R83H (PTL):
+//   Off    : Always refresh the full panel.
+//   Auto   : Diff the target 2-bpp framebuffer against the last physically committed panel
+//            contents and refresh only the 4-pixel-aligned bounding box of changed pixels
+//            (falls back to full-panel refresh on cold boot/wake, mirror/border change, or
+//            when force=true).
+//   Manual : Always use the explicit window set via set_partial_window().
+enum class EpdPartialMode : uint8_t {
+  Off = 0,
+  Auto = 1,
+  Manual = 2,
+};
+
+// Partial window (R83H PTL). X bounds align to 4-pixel (1-byte) boundaries.
 struct EpdPartialWindow {
   uint16_t x_start = 0;  // Inclusive, aligned down to multiple of 4
   uint16_t x_end = 0;    // Inclusive, aligned up to (4k + 3)
@@ -141,7 +154,19 @@ class Jd79660 : public Display {
   void set_pll_rate(EpdPllRate rate);
   EpdPllRate pll_rate() const;
 
-  // Experimental partial window (R83H PTL). Clamped to panel bounds & 4-pixel X alignment.
+  // Experimental 0xE6 (TSSET) forced-temperature byte used in EpdRefreshMode::Fast (default 0x5D).
+  void set_fast_temp_code(uint8_t code);
+  uint8_t fast_temp_code() const;
+
+  // Partial refresh policy (defaults to EpdPartialMode::Auto).
+  void set_partial_mode(EpdPartialMode mode);
+  EpdPartialMode partial_mode() const;
+  void set_auto_partial(bool enabled) {
+    set_partial_mode(enabled ? EpdPartialMode::Auto : EpdPartialMode::Off);
+  }
+
+  // Explicit partial window (R83H PTL). Switches partial mode to EpdPartialMode::Manual.
+  // Clamped to panel bounds & 4-pixel X alignment.
   void set_partial_window(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
   void clear_partial_window();
   EpdPartialWindow partial_window() const;
@@ -160,7 +185,9 @@ class Jd79660 : public Display {
     EpdRefreshMode mode = EpdRefreshMode::Standard;
     EpdBorder border = EpdBorder::White;
     EpdPllRate pll = EpdPllRate::Dynamic;
+    EpdPartialMode partial_mode = EpdPartialMode::Auto;
     EpdPartialWindow partial{};
+    uint8_t fast_temp_code = 0x5D;
     bool mirror_x = false;
     bool mirror_y = false;
   };
@@ -170,7 +197,11 @@ class Jd79660 : public Display {
   static void worker_entry(void* arg);
   void worker_loop();
 
-  EspResult<> commit_buffer_blocking(std::span<uint8_t> fb, const CommitOptions& opts);
+  std::optional<EpdPartialWindow> compute_diff_window(std::span<const uint8_t> old_fb,
+                                                      std::span<const uint8_t> new_fb) const;
+  bool is_full_panel_window(const EpdPartialWindow& win) const;
+
+  EspResult<> commit_buffer_blocking(std::span<const uint8_t> tx_data, const CommitOptions& opts);
 
   EspResult<> power_on_panel();
   void power_off_panel();
@@ -188,12 +219,16 @@ class Jd79660 : public Display {
   static uint8_t pack_panel_cfg_tag(const CommitOptions& opts);
   static void on_busy_irq(void* arg);
 
-  // Triple 2-bpp buffers (10 KB each for 200x200):
-  //   staging_fb_ : written by LVGL / draw_bitmap() (PSRAM / default heap)
-  //   pending_fb_ : latest coalesced snapshot waiting for worker (PSRAM / default heap)
-  //   tx_fb_      : active DMA buffer streamed over SPI by worker (internal DMA SRAM)
+  // 2-bpp framebuffers (10 KB each for 200x200):
+  //   staging_fb_   : written by LVGL / draw_bitmap() (PSRAM / default heap)
+  //   pending_fb_   : latest coalesced snapshot waiting for worker (PSRAM / default heap)
+  //   inflight_fb_  : full-frame snapshot currently being committed by worker (PSRAM / default heap)
+  //   committed_fb_ : exact 2-bpp pixels physically on the glass (PSRAM / default heap)
+  //   tx_fb_        : active DMA buffer streamed over SPI by worker (internal DMA SRAM)
   HeapBuffer<uint8_t> staging_fb_;
   HeapBuffer<uint8_t> pending_fb_;
+  HeapBuffer<uint8_t> inflight_fb_;
+  HeapBuffer<uint8_t> committed_fb_;
   HeapBuffer<uint8_t, 32> tx_fb_;
   size_t stride_bytes_ = 0;
 
@@ -206,7 +241,9 @@ class Jd79660 : public Display {
   mutable std::mutex commit_mtx_;
   EpdBorder border_ = EpdBorder::White;
   EpdPllRate pll_rate_ = EpdPllRate::Dynamic;
+  EpdPartialMode partial_mode_ = EpdPartialMode::Auto;
   EpdPartialWindow partial_window_{};
+  uint8_t fast_temp_code_ = 0x5D;
   bool mirror_x_ = false;
   bool mirror_y_ = false;
   bool has_pending_ = false;
@@ -218,6 +255,8 @@ class Jd79660 : public Display {
   uint32_t last_committed_hash_ = 0;
   uint32_t last_commit_ms_ = 0;
   bool has_committed_ = false;
+  bool has_committed_fb_ = false;
+  uint8_t last_committed_cfg_tag_ = 0;
   EspResult<> last_commit_result_ = ESP_OK;
 
   TaskHandle_t worker_task_ = nullptr;
