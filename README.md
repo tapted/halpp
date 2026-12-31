@@ -161,7 +161,7 @@ struct config : detail::Defaults {
 
 * `/src/halpp/` — Core HAL implementation headers and source files:
   * `/boards/` — Reusable header-only devkit presets (see [Board Presets Index](src/halpp/boards/README.md)).
-  * `/display/` — `esp_lcd` + LVGL v9 display, backlight, touch, and `/display/vendors/` panel init tables.
+  * `/display/` — `esp_lcd` + LVGL v9 displays (including `Jd79660` 4-color e-Paper with auto-diff partial refresh and `Ssd1306` OLED), backlight, touch, and `/display/vendors/` panel init tables.
   * `/audio/` — I2S master, ES8311 DAC, ES7210 ADC, software mixer, AEC, and AGC.
   * `/battery/` — ADC oneshot + calibration LiPo battery monitor.
   * `/buzzer/` — Tickless LEDC passive buzzer & melody player (see [Buzzer Guide](src/halpp/buzzer/README.md)).
@@ -169,7 +169,7 @@ struct config : detail::Defaults {
   * `/exio/` — `esp_io_expander` I2C port expander wrapper.
   * `/gpio/` — ISR-driven debounced GPIO inputs and `BidiSwitchKnob` rotary switch.
   * `/haptics/` — TI DRV2605 / DRV2605L haptic driver and `KnobBinding` rotary-haptics helper.
-  * `/i2c/` — Safe RAII wrappers for the I2C Master bus and devices.
+  * `/i2c/` — Safe RAII wrappers for the I2C Master bus and devices, including automatic 9-pulse stuck-bus recovery (`I2CMaster::recover_if_stuck()`).
   * `/ledc/` & `/led_strip/` — RAII LEDC timer/channel and RMT LED strip drivers.
   * `/network/` — Wi-Fi, ESP-NOW, NetStack, and NTP client wrappers.
   * `/rfid/` — PN532 NFC/RFID driver.

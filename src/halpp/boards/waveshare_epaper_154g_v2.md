@@ -109,8 +109,9 @@ flowchart LR
 - Draws ~45 µA idle vs. **0.3 µA** in sleep (`0xB098`). `halpp::sensors::Shtc3` wakes (`0x3517`), measures (`0x7866` normal / `0x609C` low-power), validates both CRC-8 checksums (poly `0x31`, init `0xFF`), and unconditionally returns the chip to sleep on every read.
 - **Thermal self-heating note:** Waveshare's continuous-awake demo subtracts `4.0 °C` to compensate for ESP32-S3/charger self-heating. Because deep-sleep duty cycles run near ambient temperature, `SHTC3_TEMP_OFFSET_C` defaults to `0.0f` and can be overridden in your project's `hal/board.hpp` if needed.
 
-### `PCF85063ATL` RTC (`0x51`, `halpp::Pcf85063A`)
+### `PCF85063ATL` RTC (`0x51`, `halpp::Pcf85063A`) & I²C Recovery
 - Reuses existing `halpp::Pcf85063A`. `CLKOUT` is disabled (`COF = 0b111`) to save standby current. Use `set_alarm_in_seconds()` before `BoardPower::enter_deep_sleep()` for periodic wake cycles.
+- Because `PCF85063ATL` remains VBAT-backed across MCU resets, `I2CMaster::recover_if_stuck()` automatically checks `SDA`/`SCL` at init and on `ESP_ERR_TIMEOUT` / `ESP_ERR_INVALID_RESPONSE` in `I2CDevice`, clocking 9 SCL pulses if a reset interrupted a read mid-byte.
 
 ### Audio & Deferred `halpp` Modules
 - **Speaker (`ES8311` DAC + `NS4150B` mono amp):** Works out of the box with `halpp::Es8311` once `BoardPower::set_audio_power(true)` drives `PA_EN` (`GPIO 42`) LOW (with `PA_CTRL` `GPIO 46` managed by `Speaker::PIN_AMP_ENABLE`). Call `BoardPower::set_audio_power(false)` after playback to cut audio rail quiescent draw.
