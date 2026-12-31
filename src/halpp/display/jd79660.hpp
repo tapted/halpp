@@ -52,6 +52,15 @@ enum class EpdDitherMode : uint8_t {
   FloydSteinberg = 1,  // Error-diffusion dithering for gradients/photos
 };
 
+// Border waveform color (R50H CDI VBD[2:0] with DDX=1, CDI[3:0]=0111 -> 10 hsync).
+enum class EpdBorder : uint8_t {
+  Black = 0x0,     // CDI = 0x17 (VBD=000)
+  White = 0x1,     // CDI = 0x37 (VBD=001) — panel default
+  Yellow = 0x2,    // CDI = 0x57 (VBD=010)
+  Red = 0x3,       // CDI = 0x77 (VBD=011)
+  Floating = 0x4,  // CDI = 0x97 (VBD=100, Hi-Z border)
+};
+
 class Jd79660 : public Display {
  public:
   using Display::Display;
@@ -61,6 +70,9 @@ class Jd79660 : public Display {
   bool is_initialized() const override { return initialized_; }
   EspResult<> reset() override;
   EspResult<> set_sleep(bool sleep) override;
+  // Hardware X/Y scan mirroring via R00H (PSR) SHL (bit 2) and UD (bit 3).
+  // Initialized from config::Display::{MIRROR_X, MIRROR_Y}; takes effect on next commit.
+  EspResult<> mirror(bool mirror_x, bool mirror_y) override;
 
   // Renders dirty LVGL areas into the staging framebuffer, submits to the commit worker, and
   // blocks until the physical refresh (if pixels changed) finishes.
@@ -99,6 +111,10 @@ class Jd79660 : public Display {
   void set_dither_mode(EpdDitherMode mode) { dither_mode_ = mode; }
   EpdDitherMode dither_mode() const { return dither_mode_; }
 
+  // Border color programmed via R50H (CDI) on the next commit (defaults to EpdBorder::White).
+  void set_border(EpdBorder border);
+  EpdBorder border() const;
+
   static EpdColor quantize_rgb888(uint8_t r, uint8_t g, uint8_t b);
   static EpdColor quantize_rgb565(uint16_t rgb565);
 
@@ -106,12 +122,19 @@ class Jd79660 : public Display {
   static constexpr EventBits_t kIdleBit = (1U << 0);
   static constexpr EventBits_t kStoppedBit = (1U << 1);
 
+  struct CommitOptions {
+    EpdRefreshMode mode = EpdRefreshMode::Standard;
+    EpdBorder border = EpdBorder::White;
+    bool mirror_x = false;
+    bool mirror_y = false;
+  };
+
   EspResult<> ensure_worker_started();
   void stop_worker();
   static void worker_entry(void* arg);
   void worker_loop();
 
-  EspResult<> commit_buffer_blocking(std::span<const uint8_t> fb, EpdRefreshMode mode);
+  EspResult<> commit_buffer_blocking(std::span<const uint8_t> fb, const CommitOptions& opts);
 
   EspResult<> power_on_panel();
   void power_off_panel();
@@ -121,11 +144,12 @@ class Jd79660 : public Display {
   EspResult<> send_cmd(uint8_t cmd);
   EspResult<> send_cmd_data(uint8_t cmd, const uint8_t* data, size_t len);
   EspResult<> hw_reset();
-  EspResult<> init_controller(EpdRefreshMode mode);
+  EspResult<> init_controller(const CommitOptions& opts);
   EspResult<> wait_busy(uint32_t timeout_ms = 35000);
   bool is_panel_idle() const;
 
-  static uint32_t hash_buffer(std::span<const uint8_t> buf);
+  static uint32_t hash_buffer(std::span<const uint8_t> buf, uint8_t panel_cfg_tag = 0);
+  static uint8_t pack_panel_cfg_tag(const CommitOptions& opts);
   static void on_busy_irq(void* arg);
 
   // Triple 2-bpp buffers (10 KB each for 200x200):
@@ -144,9 +168,12 @@ class Jd79660 : public Display {
   EpdDitherMode dither_mode_ = EpdDitherMode::Nearest;
 
   mutable std::mutex commit_mtx_;
+  EpdBorder border_ = EpdBorder::White;
+  bool mirror_x_ = false;
+  bool mirror_y_ = false;
   bool has_pending_ = false;
   bool pending_force_ = false;
-  EpdRefreshMode pending_mode_ = EpdRefreshMode::Standard;
+  CommitOptions pending_opts_{};
   uint32_t pending_hash_ = 0;
   bool committing_ = false;
   bool worker_stop_ = false;

@@ -93,13 +93,26 @@ EpdColor Jd79660::quantize_rgb565(uint16_t rgb565) {
 }
 
 // static
-uint32_t Jd79660::hash_buffer(std::span<const uint8_t> buf) {
+uint32_t Jd79660::hash_buffer(std::span<const uint8_t> buf, uint8_t panel_cfg_tag) {
   uint32_t hash = 2166136261U;
   for (uint8_t b : buf) {
     hash ^= b;
     hash *= 16777619U;
   }
+  if (panel_cfg_tag != 0) {
+    hash ^= panel_cfg_tag;
+    hash *= 16777619U;
+  }
   return hash;
+}
+
+// static
+uint8_t Jd79660::pack_panel_cfg_tag(const CommitOptions& opts) {
+  // Tag is 0 for the panel's default configuration (mirror_x=false, mirror_y=false,
+  // border=White) so default RTC hashes remain identical to plain framebuffer hashes.
+  const uint8_t border_xor = static_cast<uint8_t>(opts.border) ^ static_cast<uint8_t>(EpdBorder::White);
+  return static_cast<uint8_t>((opts.mirror_x ? 0x01U : 0x00U) | (opts.mirror_y ? 0x02U : 0x00U) |
+                              (border_xor << 2));
 }
 
 // static
@@ -161,6 +174,9 @@ EspResult<> Jd79660::begin() {
   // Restore last physically committed frame hash across deep sleep.
   {
     std::lock_guard lock(commit_mtx_);
+    mirror_x_ = config::Display::MIRROR_X;
+    mirror_y_ = config::Display::MIRROR_Y;
+    border_ = EpdBorder::White;
     last_committed_hash_ = s_rtc_committed_hash;
     has_committed_ = s_rtc_has_committed;
     has_pending_ = false;
@@ -229,7 +245,7 @@ void Jd79660::worker_loop() {
   for (;;) {
     xSemaphoreTake(worker_sem_, portMAX_DELAY);
     for (;;) {
-      EpdRefreshMode mode = EpdRefreshMode::Standard;
+      CommitOptions opts{};
       uint32_t hash = 0;
       {
         std::lock_guard lock(commit_mtx_);
@@ -245,7 +261,7 @@ void Jd79660::worker_loop() {
           break;
         }
         const bool force = pending_force_;
-        mode = pending_mode_;
+        opts = pending_opts_;
         hash = pending_hash_;
         has_pending_ = false;
         pending_force_ = false;
@@ -262,7 +278,7 @@ void Jd79660::worker_loop() {
       }
 
       // Physical panel cycle runs completely outside commit_mtx_ and Display::Guard.
-      EspResult<> res = commit_buffer_blocking(tx_fb_.span(), mode);
+      EspResult<> res = commit_buffer_blocking(tx_fb_.span(), opts);
 
       {
         std::lock_guard lock(commit_mtx_);
@@ -444,6 +460,23 @@ void Jd79660::refresh_now() {
   wait_for_commit();
 }
 
+EspResult<> Jd79660::mirror(bool mirror_x, bool mirror_y) {
+  std::lock_guard lock(commit_mtx_);
+  mirror_x_ = mirror_x;
+  mirror_y_ = mirror_y;
+  return ESP_OK;
+}
+
+void Jd79660::set_border(EpdBorder border) {
+  std::lock_guard lock(commit_mtx_);
+  border_ = border;
+}
+
+EpdBorder Jd79660::border() const {
+  std::lock_guard lock(commit_mtx_);
+  return border_;
+}
+
 EspResult<> Jd79660::commit_async(bool force) {
   return commit_async(refresh_mode_, force);
 }
@@ -451,9 +484,17 @@ EspResult<> Jd79660::commit_async(bool force) {
 EspResult<> Jd79660::commit_async(EpdRefreshMode mode, bool force) {
   if (!initialized_ || !staging_fb_ || !pending_fb_ || !tx_fb_) return ESP_ERR_INVALID_STATE;
 
-  const uint32_t hash = framebuffer_hash();
+  CommitOptions opts{};
+  uint32_t hash = 0;
   {
     std::lock_guard lock(commit_mtx_);
+    opts = {
+        .mode = mode,
+        .border = border_,
+        .mirror_x = mirror_x_,
+        .mirror_y = mirror_y_,
+    };
+    hash = hash_buffer(staging_fb_.span(), pack_panel_cfg_tag(opts));
     if (!force && !committing_ && !has_pending_ && has_committed_ && hash == last_committed_hash_) {
       ESP_LOGI(TAG, "Framebuffer unchanged (hash=0x%08lx); skipping e-Paper refresh",
                static_cast<unsigned long>(hash));
@@ -467,7 +508,7 @@ EspResult<> Jd79660::commit_async(EpdRefreshMode mode, bool force) {
   {
     std::lock_guard lock(commit_mtx_);
     std::memcpy(pending_fb_.data(), staging_fb_.data(), staging_fb_.size());
-    pending_mode_ = mode;
+    pending_opts_ = opts;
     pending_hash_ = hash;
     pending_force_ = pending_force_ || force;
     has_pending_ = true;
@@ -629,60 +670,72 @@ EspResult<> Jd79660::wait_busy(uint32_t timeout_ms) {
     return ESP_OK;
   }
 
-  EspResult<> Jd79660::init_controller(EpdRefreshMode mode) {
-    if (EspError err = hw_reset()) return err;
+EspResult<> Jd79660::init_controller(const CommitOptions& opts) {
+  if (EspError err = hw_reset()) return err;
 
-    const uint8_t reg_4d[] = {0x78};
-    const uint8_t reg_psr[] = {0x0F, 0x29};
-    const uint8_t reg_btst[] = {0x0D, 0x12, 0x30, 0x20, 0x19, 0x2A, 0x22};
-    const uint8_t reg_cdi[] = {0x37};
-    const uint8_t reg_tres[] = {
-        static_cast<uint8_t>(config_.width >> 8),
-        static_cast<uint8_t>(config_.width & 0xFF),
-        static_cast<uint8_t>(config_.height >> 8),
-        static_cast<uint8_t>(config_.height & 0xFF),
-    };
-    const uint8_t reg_e9[] = {0x01};
-    const uint8_t reg_pll[] = {0x08};
+  // R00H (PSR) param 0: bit 0 RST_N=1, bit 1 SHD_N=1, bit 2 SHL (1=shift right, 0=mirror X),
+  // bit 3 UD (1=scan up, 0=mirror Y).
+  // Param 1 = 0x29: TS_AUTO=1 (auto internal temperature read on RST_N), FOPT=1, VC_LUTZ=1.
+  uint8_t psr0 = 0x0F;
+  if (opts.mirror_x) psr0 &= static_cast<uint8_t>(~(1U << 2));
+  if (opts.mirror_y) psr0 &= static_cast<uint8_t>(~(1U << 3));
 
-    if (EspError err = send_cmd_data(0x4D, reg_4d, sizeof(reg_4d))) return err;
-    if (EspError err = send_cmd_data(0x00, reg_psr, sizeof(reg_psr))) return err;
-    if (EspError err = send_cmd_data(0x06, reg_btst, sizeof(reg_btst))) return err;
-    if (EspError err = send_cmd_data(0x50, reg_cdi, sizeof(reg_cdi))) return err;
-    if (EspError err = send_cmd_data(0x61, reg_tres, sizeof(reg_tres))) return err;
-    if (EspError err = send_cmd_data(0xE9, reg_e9, sizeof(reg_e9))) return err;
-    if (EspError err = send_cmd_data(0x30, reg_pll, sizeof(reg_pll))) return err;
+  // R50H (CDI): VBD[2:0] in bits [7:5], DDX=1 (bit 4), CDI[3:0]=0111 (10 hsync).
+  const uint8_t cdi = static_cast<uint8_t>((static_cast<uint8_t>(opts.border) << 5) | 0x17U);
 
-    // Power ON (PON) and wait for booster ready.
-    if (EspError err = send_cmd(0x04)) return err;
+  const uint8_t reg_4d[] = {0x78};
+  const uint8_t reg_psr[] = {psr0, 0x29};
+  const uint8_t reg_btst[] = {0x0D, 0x12, 0x30, 0x20, 0x19, 0x2A, 0x22};
+  const uint8_t reg_cdi[] = {cdi};
+  const uint8_t reg_tres[] = {
+      static_cast<uint8_t>(config_.width >> 8),
+      static_cast<uint8_t>(config_.width & 0xFF),
+      static_cast<uint8_t>(config_.height >> 8),
+      static_cast<uint8_t>(config_.height & 0xFF),
+  };
+  const uint8_t reg_e9[] = {0x01};
+  const uint8_t reg_pll[] = {0x08};
+
+  if (EspError err = send_cmd_data(0x4D, reg_4d, sizeof(reg_4d))) return err;
+  if (EspError err = send_cmd_data(0x00, reg_psr, sizeof(reg_psr))) return err;
+  if (EspError err = send_cmd_data(0x06, reg_btst, sizeof(reg_btst))) return err;
+  if (EspError err = send_cmd_data(0x50, reg_cdi, sizeof(reg_cdi))) return err;
+  if (EspError err = send_cmd_data(0x61, reg_tres, sizeof(reg_tres))) return err;
+  if (EspError err = send_cmd_data(0xE9, reg_e9, sizeof(reg_e9))) return err;
+  if (EspError err = send_cmd_data(0x30, reg_pll, sizeof(reg_pll))) return err;
+
+  // Power ON (PON) and wait for booster ready.
+  if (EspError err = send_cmd(0x04)) return err;
+  if (EspError err = wait_busy(5000)) return err;
+
+  if (opts.mode == EpdRefreshMode::Fast) {
+    const uint8_t reg_e0[] = {0x02};
+    const uint8_t reg_e6[] = {0x5D};
+    const uint8_t reg_a5[] = {0x00};
+    if (EspError err = send_cmd_data(0xE0, reg_e0, sizeof(reg_e0))) return err;
+    if (EspError err = send_cmd_data(0xE6, reg_e6, sizeof(reg_e6))) return err;
+    if (EspError err = send_cmd_data(0xA5, reg_a5, sizeof(reg_a5))) return err;
     if (EspError err = wait_busy(5000)) return err;
-
-    if (mode == EpdRefreshMode::Fast) {
-      const uint8_t reg_e0[] = {0x02};
-      const uint8_t reg_e6[] = {0x5D};
-      const uint8_t reg_a5[] = {0x00};
-      if (EspError err = send_cmd_data(0xE0, reg_e0, sizeof(reg_e0))) return err;
-      if (EspError err = send_cmd_data(0xE6, reg_e6, sizeof(reg_e6))) return err;
-      if (EspError err = send_cmd_data(0xA5, reg_a5, sizeof(reg_a5))) return err;
-      if (EspError err = wait_busy(5000)) return err;
-    }
-
-    return ESP_OK;
   }
 
-  EspResult<> Jd79660::commit_buffer_blocking(std::span<const uint8_t> fb, EpdRefreshMode mode) {
-    const int64_t t_start = esp_timer_get_time();
-    const uint32_t hash = hash_buffer(fb);
-    ESP_LOGI(TAG, "Starting e-Paper commit (mode=%s, %u bytes)...",
-             mode == EpdRefreshMode::Fast ? "Fast" : "Standard", static_cast<unsigned>(fb.size()));
+  return ESP_OK;
+}
 
-    struct RailGuard {
-      Jd79660* self;
-      ~RailGuard() { self->power_off_panel(); }
-    } rail_guard{this};
+EspResult<> Jd79660::commit_buffer_blocking(std::span<const uint8_t> fb, const CommitOptions& opts) {
+  const int64_t t_start = esp_timer_get_time();
+  const uint32_t hash = hash_buffer(fb, pack_panel_cfg_tag(opts));
+  ESP_LOGI(TAG, "Starting e-Paper commit (mode=%s, mirror=%d/%d, border=%u, %u bytes)...",
+           opts.mode == EpdRefreshMode::Fast ? "Fast" : "Standard", opts.mirror_x ? 1 : 0,
+           opts.mirror_y ? 1 : 0, static_cast<unsigned>(opts.border),
+           static_cast<unsigned>(fb.size()));
 
-    if (EspError err = power_on_panel()) return err;
-    if (EspError err = init_controller(mode)) return err;
+  struct RailGuard {
+    Jd79660* self;
+    ~RailGuard() { self->power_off_panel(); }
+  } rail_guard{this};
+
+  if (EspError err = power_on_panel()) return err;
+  if (EspError err = init_controller(opts)) return err;
 
     // Stream the full 2-bpp framebuffer via SPI DMA (0x10 = Data Start Transmission).
     if (SemaphoreHandle_t sem = flush_sem()) {

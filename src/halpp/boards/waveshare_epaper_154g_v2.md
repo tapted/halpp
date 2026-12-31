@@ -90,8 +90,20 @@ flowchart LR
 ### 1.54" 4-Color e-Paper (`JD79660AA`, `halpp::Jd79660`)
 - **Resolution & Packing:** 200 × 200, 2 bits per pixel (`10,000` bytes total, 4 pixels/byte MSB-first):
   - `0x0` = Black, `0x1` = White, `0x2` = Yellow, `0x3` = Red.
-- **Refresh Times:** ~20 s (Standard OTP init) or ~12 s (Fast init via `0xE0=0x02`, `0xE6=0x5D`, `0xA5=0x00`).
-- **LVGL Integration:** LVGL renders into an 80 KB `RGB565` buffer in PSRAM (`USE_PSRAM_BUFFER = true`, `DOUBLE_BUFFERED = false`). `Jd79660::draw_bitmap()` quantizes/dithers into the 10 KB 2-bpp DMA buffer synchronously; calling `commit()` or `refresh_now()` handles full power-up → init → DMA transfer → interrupt-driven `BUSY_N` wait → sleep → rail power-off.
+- **Control Pins & Unwired `J10` Signals:**
+  - All 6 active 4-wire SPI/control pins (`BUSY=8`, `RST=9`, `D/C=10`, `CS=11`, `SCLK=12`, `SDI=13`) plus the power MOSFET (`EPD3V3_EN=6`) are wired to ESP32-S3 GPIOs.
+  - `BS` (pin 8) is tied to `GND` via `R48` (`0 Ω`) → locked to 4-wire SPI.
+  - `TSCL` / `TSDA` (pins 6–7, optional external LM75 I²C master port) are left **NC**.
+  - `SDI` is write-only in standard 4-wire SPI (no `MISO` line), so SPI readback commands (`R40H TSC`, `R51H LPD`, `R70H REV`, `R81H VV`, `R92H RMTP`) are unused.
+- **Built-In Temperature Sensor:** The `JD79660AA` includes an internal temperature sensor used automatically to select the factory-calibrated MTP waveform LUT (`R00H PSR` param 2 = `0x29` sets `TS_AUTO = 1` on reset; `R41H TSE` defaults to `0x00`, internal sensor enabled with `0 °C` offset). No external sensor wiring is required.
+- **Refresh Modes & Times:**
+  - `EpdRefreshMode::Standard`: ~20.6 s at room temperature (best 4-color saturation).
+  - `EpdRefreshMode::Fast`: ~12–17.5 s via `0xE0=0x02`, `0xE6=0x5D`, `0xA5=0x00` (overrides the temperature-indexed LUT selector to pick a shorter high-temperature waveform).
+  - **No sub-second partial refresh:** Although `R83H (PTL)` exists in the register map, gates still scan the full panel and 4-color Spectra/G-series ink requires the full multi-pigment sorting waveform to prevent severe ghosting.
+- **Hardware Mirroring & Border Color:**
+  - **Mirror (`R00H PSR` `SHL` bit 2 / `UD` bit 3):** Initialized from `config::Display::{MIRROR_X, MIRROR_Y}` and changeable at runtime via `Display::mirror(mirror_x, mirror_y)`.
+  - **Border (`R50H CDI` `VBD[2:0]` with `DDX=1`, `CDI=0111`):** Configurable via `Jd79660::set_border(EpdBorder)` (`Black=0x17`, `White=0x37` default, `Yellow=0x57`, `Red=0x77`, `Floating=0x97`). Both mirror and border settings are folded into the commit hash so changes always trigger a physical refresh.
+- **LVGL & Async Worker Integration:** LVGL renders into an 80 KB `RGB565` buffer in PSRAM (`USE_PSRAM_BUFFER = true`, `DOUBLE_BUFFERED = false`). `Jd79660::draw_bitmap()` quantizes/dithers (`Nearest` or `FloydSteinberg`) into a 10 KB 2-bpp staging buffer synchronously. A dedicated low-priority FreeRTOS worker (`epd_commit`, triple-buffered with 10 KB internal DMA `tx_fb_`) runs the full power-gated cycle (`EPD3V3_EN` ON held LOW → SPI init → `RST` held HIGH → init → DMA `0x10` → `DRF` with 500 ms tickless `wait_busy()` slices + `BUSY_N` edge IRQ → `POF` → `DSLP` → pin isolation → `EPD3V3_EN` OFF). `refresh_async()` / `commit_async()` coalesce rapid updates without blocking `main_loop`; the last committed hash persists in `RTC_DATA_ATTR` across deep sleep to skip unchanged frames.
 
 ### `SHTC3` Temperature & Humidity Sensor (`0x70`, `halpp::sensors::Shtc3`)
 - Draws ~45 µA idle vs. **0.3 µA** in sleep (`0xB098`). `halpp::sensors::Shtc3` wakes (`0x3517`), measures (`0x7866` normal / `0x609C` low-power), validates both CRC-8 checksums (poly `0x31`, init `0xFF`), and unconditionally returns the chip to sleep on every read.
@@ -100,6 +112,7 @@ flowchart LR
 ### `PCF85063ATL` RTC (`0x51`, `halpp::Pcf85063A`)
 - Reuses existing `halpp::Pcf85063A`. `CLKOUT` is disabled (`COF = 0b111`) to save standby current. Use `set_alarm_in_seconds()` before `BoardPower::enter_deep_sleep()` for periodic wake cycles.
 
-### Deferred `halpp` Modules (Future Work)
-- **Audio (`ES8311` as combined Speaker DAC + Mic ADC):** Unlike the 1.85C V2 (which uses `ES8311` + `ES7210`), this board connects analog MEMS mic `MIC2` directly to `ES8311` `MIC1P`/`MIC1N` and returns audio on `I2S_ASDOUT` (`GPIO 16`). `halpp::Es8311` currently subclasses `Speaker` only — a future uplift should expose its ADC path (implementing `Microphone` or a paired adapter) and gate `Power::PIN_AUDIO_POWER` (`GPIO 42`) before talking to `0x18` on I²C.
-- **MicroSD (`SdCard` 1-bit SDMMC):** `GPIO 39/40/41` are mapped in `SdCard` (`BUS_WIDTH = 1`, `PIN_CHIP_SELECT = GPIO_NUM_NC`) ready for a future `halpp::storage::SdCard` module.
+### Audio & Deferred `halpp` Modules
+- **Speaker (`ES8311` DAC + `NS4150B` mono amp):** Works out of the box with `halpp::Es8311` once `BoardPower::set_audio_power(true)` drives `PA_EN` (`GPIO 42`) LOW (with `PA_CTRL` `GPIO 46` managed by `Speaker::PIN_AMP_ENABLE`). Call `BoardPower::set_audio_power(false)` after playback to cut audio rail quiescent draw.
+- **Microphone (`ES8311` ADC — deferred):** Unlike the 1.85C V2 (which uses `ES8311` + `ES7210`), this board connects analog MEMS mic `MIC2` directly to `ES8311` `MIC1P`/`MIC1N` and returns audio on `I2S_ASDOUT` (`GPIO 16`). `halpp::Es8311` currently subclasses `Speaker` only — a future uplift should expose its ADC path (implementing `Microphone` or a paired adapter).
+- **MicroSD (`SdCard` 1-bit SDMMC — deferred):** `GPIO 39/40/41` are mapped in `SdCard` (`BUS_WIDTH = 1`, `PIN_CHIP_SELECT = GPIO_NUM_NC`) ready for a future `halpp::storage::SdCard` module.

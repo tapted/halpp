@@ -70,7 +70,7 @@ class Display : public DisplayBase {
   EspResult<> set_idle_mode(bool idle);
   virtual EspResult<> set_sleep(bool sleep);
   EspResult<> invert(bool inverted);
-  EspResult<> mirror(bool mirror_x, bool mirror_y);
+  virtual EspResult<> mirror(bool mirror_x, bool mirror_y);
   EspResult<> swap_xy(bool swap);
 
   // Fills a rectangle safely using a fixed-size DMA chunking buffer
