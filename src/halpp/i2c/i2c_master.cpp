@@ -23,13 +23,16 @@ constexpr uint32_t kHwClearWaitUs =
     std::max<uint32_t>(150u, I2CConfig::CLK_SPEED > 0 ? (12u * 1'000'000u) / I2CConfig::CLK_SPEED
                                                       : 150u);
 
-// Clock up to 9 SCL pulses at 100 kHz in open-drain GPIO mode until SDA is released,
+// Clock up to 18 SCL pulses at 50 kHz in open-drain GPIO mode until SDA is released,
 // then emit a clean STOP condition (SDA 0->1 while SCL=1).
 // Works reliably on ESP32-S3 where i2c_master_bus_reset() relies on the hardware
 // scl_rst_slv_en FSM, whose completion check (i2c_ll_master_is_bus_clear_done) is a
 // stub in ESP-IDF, never emits STOP, and fails before device clock timing is programmed.
 void bitbang_recover_bus(gpio_num_t sda, gpio_num_t scl, bool enable_pullup) {
-  constexpr uint32_t kHalfPeriodUs = 5;  // 100 kHz standard mode
+  constexpr uint32_t kHalfPeriodUs = 10;  // 50 kHz (generous margin for 4.7k pull-up rise time)
+
+  gpio_hold_dis(sda);
+  gpio_hold_dis(scl);
 
   // Release both lines before switching to GPIO open-drain so neither glitches LOW.
   gpio_set_level(sda, 1);
@@ -47,8 +50,8 @@ void bitbang_recover_bus(gpio_num_t sda, gpio_num_t scl, bool enable_pullup) {
   }
   esp_rom_delay_us(kHalfPeriodUs);
 
-  // Clock up to 9 SCL pulses while a slave holds SDA LOW.
-  for (int i = 0; i < 9 && gpio_get_level(sda) == 0; ++i) {
+  // Clock up to 18 SCL pulses (two byte frames) while a slave holds SDA LOW.
+  for (int i = 0; i < 18 && gpio_get_level(sda) == 0; ++i) {
     gpio_set_level(scl, 0);
     esp_rom_delay_us(kHalfPeriodUs);
     gpio_set_level(scl, 1);
@@ -194,6 +197,11 @@ esp_err_t I2CMaster::reset() {
     // On ESP32-S3, i2c_ll_master_is_bus_clear_done() is a stub returning false, so
     // i2c_master_bus_reset() returns while HW clear-bus SCL pulses are still in flight.
     esp_rom_delay_us(kHwClearWaitUs);
+    if constexpr (I2CConfig::PIN_SCL != GPIO_NUM_NC) {
+      for (int i = 0; i < 50 && gpio_get_level(I2CConfig::PIN_SCL) == 0; ++i) {
+        esp_rom_delay_us(100);
+      }
+    }
   }
   return err;
 }
@@ -210,6 +218,8 @@ bool I2CMaster::recover_if_stuck() {
     ESP_LOGW(TAG, "I2C bus stuck (sda=%d, scl=%d); running GPIO bus recovery...", sda, scl);
     if constexpr (I2CConfig::BUS_NUM < SOC_I2C_NUM) {
       bitbang_recover_bus(I2CConfig::PIN_SDA, I2CConfig::PIN_SCL, I2CConfig::ENABLE_PULLUP);
+      ESP_LOGI(TAG, "I2C GPIO bit-bang done (sda=%d, scl=%d)",
+               gpio_get_level(I2CConfig::PIN_SDA), gpio_get_level(I2CConfig::PIN_SCL));
       reconnect_i2c_pins(I2CConfig::PIN_SDA, I2CConfig::PIN_SCL, I2CConfig::BUS_NUM);
     }
 
