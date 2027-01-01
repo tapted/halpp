@@ -137,7 +137,9 @@ constexpr uint8_t ADC1C_EQ_HPF_DEFAULT = 0x6A;
 constexpr uint8_t DAC31_SOFT_MUTE = 1u << 6;
 constexpr uint8_t DAC31_HARD_MUTE = 1u << 5;
 constexpr uint8_t DAC31_MUTE_MASK = DAC31_SOFT_MUTE | DAC31_HARD_MUTE;
-constexpr uint8_t DAC32_VOL_MIN = 0x00;  // -95.5 dB
+constexpr uint8_t DAC32_VOL_MIN = 0x00;    // -95.5 dB (mute)
+constexpr uint8_t DAC32_VOL_FLOOR = 0x83;  // -30.0 dB (quietest audible floor for 1..100% curve)
+constexpr uint8_t DAC32_VOL_0DB = 0xBF;    // 0.0 dB (unity; values > 0xBF digitally boost/clip)
 constexpr uint8_t DAC37_RAMPRATE_DEFAULT = 0x08;
 constexpr uint8_t DAC37_RAMPRATE_MASK = 0x0F;
 
@@ -514,11 +516,17 @@ EspResult<void> Es8311::config_format(Es8311Resolution res) {
 }
 
 EspResult<void> Es8311::set_voice_volume(int percent) {
-  if (percent < 0) percent = 0;
-  if (percent > 100) percent = 100;
+  percent = std::clamp(percent, 0, 100);
 
+  // ES8311 REG32 spans -95.5 dB (0x00) to +32.0 dB (0xFF) in 0.5 dB steps, with 0xBF = 0.0 dB.
+  // Map 0% -> mute (0x00) and 1..100% linearly in dB across -30.0 dB (0x83) .. 0.0 dB (0xBF)
+  // so low settings remain audible and 100% reaches full-scale unity without digital clipping.
   const uint8_t reg32 =
-      (percent == 0) ? DAC32_VOL_MIN : static_cast<uint8_t>(((percent * 256) / 100) - 1);
+      (percent == 0)
+          ? DAC32_VOL_MIN
+          : static_cast<uint8_t>(
+                DAC32_VOL_FLOOR +
+                ((percent * static_cast<int>(DAC32_VOL_0DB - DAC32_VOL_FLOOR)) + 50) / 100);
   return write_reg(ES8311_DAC_REG32, reg32);
 }
 
