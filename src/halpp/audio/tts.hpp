@@ -3,9 +3,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <span>
 
 #include "espbase/esp_result.hpp"
+#include "halpp/audio/audio_sink.hpp"
 #include "halpp/config.hpp"
 
 // FreeRTOS: `SemaphoreHandle_t` is `struct QueueDefinition*`. Forward-declared so this header
@@ -14,97 +14,15 @@ struct QueueDefinition;
 
 namespace halpp::audio {
 
-class Speaker;
-class Mixer;
+// Backwards-compatible aliases for the generalized AudioSink types in audio_sink.hpp.
+using SpeechSink = AudioSink;
+using SpeakerSpeechSink = SpeakerAudioSink;
+using MixerSpeechSink = MixerAudioSink;
 
-// Read-only view of a cancellation flag. A default-constructed token is never cancelled and marks
-// the operation as non-interruptible (e.g. SpeechHandle::speak_blocking()).
-class CancelToken {
- public:
-  constexpr CancelToken() = default;
-  explicit constexpr CancelToken(const std::atomic<bool>& flag) : flag_(&flag) {}
-
-  bool requested() const { return flag_ && flag_->load(std::memory_order_acquire); }
-  constexpr bool interruptible() const { return flag_ != nullptr; }
-
- private:
-  const std::atomic<bool>* flag_ = nullptr;
-};
-
-// Destination for synthesized speech: mono, 16-bit PCM at the rate passed to begin().
-//
-// SpeechHandle drives a sink as: begin() -> write()* -> drain() (only if not cancelled) and then
-// end() (unless the handle is kept warm). write() is called once per synthesized chunk, so the
-// virtual dispatch cost is negligible next to synthesis and the blocking audio write itself.
-// Cancellation is checked by the caller around every write(); sinks only need `cancel` to bound
-// their own blocking waits.
-class SpeechSink {
- public:
-  // Prepares the sink to accept PCM. Called before every utterance, so it must be cheap when the
-  // sink is already active (keep-warm). On failure the sink must leave itself idle.
-  virtual EspResult<> begin(uint32_t sample_rate_hz, uint8_t volume_pct, CancelToken cancel) = 0;
-
-  // Queues `pcm` for playback. Returns false to abort the utterance.
-  virtual bool write(std::span<const int16_t> pcm, CancelToken cancel) = 0;
-
-  // Lets the tail of a completed utterance play out before end() may cut it off.
-  virtual void drain(CancelToken cancel) = 0;
-
-  // Releases any audio session held by the sink. Must be idempotent.
-  virtual void end() = 0;
-
- protected:
-  constexpr SpeechSink() = default;
-  ~SpeechSink() = default;
-  SpeechSink(const SpeechSink&) = delete;
-  SpeechSink& operator=(const SpeechSink&) = delete;
-};
-
-// Plays speech directly on a Speaker. If the Speaker is idle, the sink powers the optional
-// BoardPower audio rail and starts TX itself (and stops both in end()); a Speaker that is already
-// running is left as-is. Also applies hardware volume and flushes trailing I2S DMA silence.
-// The Speaker must be configured for 16-bit mono at the synthesizer's sample rate; use
-// MixerSpeechSink for any other output format.
-class SpeakerSpeechSink final : public SpeechSink {
- public:
-  explicit constexpr SpeakerSpeechSink(Speaker& speaker) : speaker_(speaker) {}
-  ~SpeakerSpeechSink() { end(); }
-
-  EspResult<> begin(uint32_t sample_rate_hz, uint8_t volume_pct, CancelToken cancel) override;
-  bool write(std::span<const int16_t> pcm, CancelToken cancel) override;
-  void drain(CancelToken cancel) override;
-  void end() override;
-
- private:
-  Speaker& speaker_;
-  bool started_tx_ = false;
-  bool audio_powered_ = false;
-  uint8_t volume_pct_ = 0;
-};
-
-// Mixes speech into an already-running Mixer through its own mono 16-bit stream (resampled by
-// the Mixer), leaving the shared Mixer and Speaker running. `volume_pct` is applied as the stream
-// gain (on top of the Mixer's master volume). Implemented in tts_mixer_sink.cpp so that builds
-// listing halpp sources explicitly only need mixer.cpp when they use this sink.
-class MixerSpeechSink final : public SpeechSink {
- public:
-  explicit constexpr MixerSpeechSink(Mixer& mixer) : mixer_(mixer) {}
-  ~MixerSpeechSink() { end(); }
-
-  EspResult<> begin(uint32_t sample_rate_hz, uint8_t volume_pct, CancelToken cancel) override;
-  bool write(std::span<const int16_t> pcm, CancelToken cancel) override;
-  void drain(CancelToken cancel) override;
-  void end() override;
-
- private:
-  Mixer& mixer_;
-  int stream_id_ = -1;
-};
-
-// Interruptible offline (sanoTTS) speech playback into a SpeechSink, holding CPU-frequency and
+// Interruptible offline (sanoTTS) speech playback into an AudioSink, holding CPU-frequency and
 // no-light-sleep PM locks while speaking. The sink must outlive the handle.
 //
-//   SpeakerSpeechSink sink{speaker};   // or MixerSpeechSink sink{mixer};
+//   SpeakerAudioSink sink{speaker};   // or MixerAudioSink sink{mixer};
 //   SpeechHandle tts{sink};
 //   tts.speak_async("Your turn");
 //
@@ -121,7 +39,7 @@ class SpeechHandle {
   // Longest utterance accepted by speak_async(); longer text is truncated (with a warning).
   static constexpr size_t kMaxAsyncTextLen = 127;
 
-  explicit constexpr SpeechHandle(SpeechSink& sink) : sink_(sink) {}
+  explicit constexpr SpeechHandle(AudioSink& sink) : sink_(sink) {}
   ~SpeechHandle();
 
   SpeechHandle(const SpeechHandle&) = delete;
@@ -160,7 +78,7 @@ class SpeechHandle {
   static void worker_entry(void* arg);
   EspResult<> speak(const char* text, uint8_t volume_pct, CancelToken cancel);
 
-  SpeechSink& sink_;
+  AudioSink& sink_;
   bool keep_warm_ = false;
 
   std::atomic<bool> cancel_requested_{false};
